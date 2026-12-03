@@ -1122,8 +1122,8 @@ defmodule Vagus.Core.LifecycleTest do
       {fake, opts} = engine(core("2026.10.0", :running))
       versions = start_versions("2026.10.0")
 
-      assert Lifecycle.update("2026.12.0", opts ++ [versions: versions]) ==
-               {:error, {:unsupported_core, "2026.12.0", @ceiling}}
+      assert Lifecycle.update("2027.1.0", opts ++ [versions: versions]) ==
+               {:error, {:unsupported_core, "2027.1.0", @ceiling}}
 
       assert Fake.calls(fake) == []
       assert Versions.installed(versions) == "2026.10.0"
@@ -1138,7 +1138,7 @@ defmodule Vagus.Core.LifecycleTest do
 
     test "with no target, a feed above the ceiling resolves to the ceiling" do
       {fake, opts} = engine()
-      versions = start_versions_with_feed("2026.10.0", "2026.12.1")
+      versions = start_versions_with_feed("2026.10.0", "2027.1.1")
 
       assert {:ok, @ceiling} = Lifecycle.update(nil, opts ++ [versions: versions])
       assert {:pull, [image]} = hd(Fake.calls(fake))
@@ -1150,8 +1150,8 @@ defmodule Vagus.Core.LifecycleTest do
       on_exit(fn -> Application.delete_env(:vagus, Vagus.Core.Supported) end)
       {_fake, opts} = engine()
 
-      assert {:ok, "2026.12.0"} =
-               Lifecycle.update("2026.12.0", opts ++ [versions: start_versions("2026.10.0")])
+      assert {:ok, "2027.1.0"} =
+               Lifecycle.update("2027.1.0", opts ++ [versions: start_versions("2026.10.0")])
     end
   end
 

@@ -7,7 +7,7 @@ defmodule Vagus.Core.VersionsCeilingTest do
   alias Vagus.Core.{Supported, Versions}
 
   @ceiling Supported.version()
-  @above "2026.12.1"
+  @above "2027.1.1"
 
   defp start_versions(feed, opts) do
     name = :"versions_ceiling_#{System.unique_integer([:positive])}"
@@ -70,9 +70,9 @@ defmodule Vagus.Core.VersionsCeilingTest do
     end
 
     test "installed above the ceiling: offered nothing newer" do
-      %{server: s} = start_versions("2027.1.0", installed: "2026.12.0")
+      %{server: s} = start_versions("2027.2.0", installed: "2027.1.0")
 
-      assert Versions.latest(s) == "2026.12.0"
+      assert Versions.latest(s) == "2027.1.0"
       refute Versions.update_available?(s)
     end
   end
@@ -89,9 +89,9 @@ defmodule Vagus.Core.VersionsCeilingTest do
       refute_receive {:notify, _}
 
       settled(ctx.server)
-      new_feed(ctx, "2027.1.0")
+      new_feed(ctx, "2027.2.0")
       Versions.latest(ctx.server)
-      assert_receive {:notify, {:hold, "2027.1.0"}}
+      assert_receive {:notify, {:hold, "2027.2.0"}}
 
       assert %{"notification_id" => "vagus_core_update_held", "message" => message} =
                Versions.notification(@above)
