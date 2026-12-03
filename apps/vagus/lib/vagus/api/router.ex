@@ -188,7 +188,11 @@ defmodule Vagus.API.Router do
   # value is non-nil, so a field never posted stays exactly the static
   # default (`nil` for all three today).
   get "/supervisor/info" do
-    attrs = merge_present(StaticData.supervisor_info(), SupervisorOptions.get())
+    attrs =
+      StaticData.supervisor_info()
+      |> merge_present(SupervisorOptions.get())
+      |> Map.put(:feature_flags, SupervisorOptions.feature_flags())
+
     Envelope.send_ok(conn, SupervisorInfo.build!(attrs))
   end
 
@@ -1575,7 +1579,7 @@ defmodule Vagus.API.Router do
   # Upstream's `SCHEMA_OPTIONS` (`supervisor/api/supervisor.py`), PREVENT_EXTRA.
   @supervisor_options_keys ~w(
     channel addons_repositories timezone country wait_boot debug debug_block
-    logging diagnostics auto_update detect_blocking_io
+    logging diagnostics auto_update detect_blocking_io feature_flags
   )
   @supervisor_options_channels ~w(stable beta dev)
   @supervisor_options_logging_levels ~w(debug info warning error critical)
@@ -1600,16 +1604,38 @@ defmodule Vagus.API.Router do
          {:ok, diagnostics} <- fetch_typed(params, "diagnostics", &validate_boolean/1),
          {:ok, _auto_update} <- fetch_typed(params, "auto_update", &validate_boolean/1),
          {:ok, _detect_blocking_io} <-
-           fetch_typed(params, "detect_blocking_io", &validate_boolean/1) do
+           fetch_typed(params, "detect_blocking_io", &validate_boolean/1),
+         {:ok, feature_flags} <- fetch_typed(params, "feature_flags", &validate_feature_flags/1) do
       persisted =
         %{}
         |> put_if_present("timezone", timezone)
         |> put_if_present("country", country)
         |> put_if_present("diagnostics", diagnostics)
+        |> put_if_present("feature_flags", feature_flags)
 
       {:ok, persisted}
     end
   end
+
+  # Upstream's `{vol.Coerce(FeatureFlag): vol.Boolean()}`: every key a known
+  # flag, every value a boolean. `Vagus.API.SupervisorOptions` keeps the app
+  # flags and drops the V2 ones, which have nothing here to switch.
+  defp validate_feature_flags(%{} = flags) do
+    names = SupervisorOptions.feature_flag_names()
+
+    cond do
+      unknown = Enum.find(Map.keys(flags), &(&1 not in names)) ->
+        {:error, "has unknown flag #{inspect(unknown, limit: 20, printable_limit: 64)}"}
+
+      not Enum.all?(Map.values(flags), &is_boolean/1) ->
+        {:error, "values must be booleans"}
+
+      true ->
+        {:ok, flags}
+    end
+  end
+
+  defp validate_feature_flags(_other), do: {:error, "must be an object"}
 
   # Runs `validator` against `params[key]` when present, prefixing any error
   # with the field name (so a 400 body reads e.g. "timezone must be a

@@ -191,8 +191,15 @@ defmodule Vagus.API.SourceGuard do
   Answers `true` for everything when the guard is disabled, so the check is
   safe to call unconditionally from the pipeline.
   """
-  @spec allowed?(:inet.ip_address() | nil) :: boolean()
+  @spec allowed?(:inet.ip_address() | {:local, binary()} | nil) :: boolean()
   def allowed?(nil), do: not enabled?()
+
+  # A request accepted on a unix socket (`Vagus.API.CoreSocket`) has no
+  # address to grade: Bandit reports the peer as `{:local, path}`. Only a
+  # process that can open the socket file reaches it, and the file is 0600 in
+  # a 0700 directory, so the filesystem already made the decision this guard
+  # makes for TCP.
+  def allowed?({:local, _path}), do: true
 
   def allowed?(ip) do
     not enabled?() or loopback?(ip) or hassio?(ip) or local?(ip)

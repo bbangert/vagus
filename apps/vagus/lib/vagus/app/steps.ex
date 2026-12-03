@@ -14,6 +14,7 @@ defmodule Vagus.App.Steps do
 
   alias Vagus.Addon.Backend.{Native, Spec}
   alias Vagus.Addon.{Config, Devices, OptionsSchema, Ports, Store}
+  alias Vagus.App.Capabilities
   alias Vagus.DSP
   alias Vagus.Ingress.Panels
   alias Vagus.Network
@@ -546,6 +547,12 @@ defmodule Vagus.App.Steps do
     end
   end
 
+  # Read when the spec is built, so a flag change applies at the app's next
+  # start, as upstream's does. `opts[:feature_flags]` keeps hermetic callers
+  # off the options store.
+  defp feature_flags(opts),
+    do: Keyword.get_lazy(opts, :feature_flags, &Vagus.API.SupervisorOptions.feature_flags/0)
+
   @doc """
   Builds the runtime-neutral `Backend.Spec` for `config`.
 
@@ -592,6 +599,7 @@ defmodule Vagus.App.Steps do
       dns_options: Network.container_dns().dns_options,
       init: config.init,
       cap_add: config.privileged,
+      cap_drop: Capabilities.dropped(config.privileged, feature_flags(opts)),
       tmpfs: if(config.host_ipc, do: %{}, else: %{"/dev/shm" => ""}),
       mounts: mounts(config, data_root),
       device_cgroup_rules: Devices.cgroup_rules(config, protected),

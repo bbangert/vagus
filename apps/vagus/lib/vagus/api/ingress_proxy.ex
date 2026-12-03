@@ -474,6 +474,11 @@ defmodule Vagus.API.IngressProxy do
   # hop — matching §B2.2 step 4's "re-appended again with Supervisor's own
   # peer view" (here Vagus is the only hop, so there's just the one
   # append).
+  #
+  # A request Core sent over its unix socket (`Vagus.API.CoreSocket`) has no
+  # peer address, so the header is forwarded as Core wrote it.
+  defp append_forwarded_for(headers, %Plug.Conn{remote_ip: {:local, _path}}), do: headers
+
   defp append_forwarded_for(headers, conn) do
     peer = conn.remote_ip |> :inet.ntoa() |> to_string()
 
