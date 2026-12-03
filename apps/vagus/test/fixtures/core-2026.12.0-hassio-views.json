@@ -1,6 +1,6 @@
 {
-  "_core_version": "2026.11.3",
-  "_source": "homeassistant/components/hassio/**/*.py at tag 2026.11.3",
+  "_core_version": "2026.12.0",
+  "_source": "homeassistant/components/hassio/**/*.py at tag 2026.12.0",
   "urls": [
     "/api/hassio/{path:.+}",
     "/api/hassio_auth",

@@ -21,9 +21,9 @@ defmodule Vagus.Core.SupportedTest do
 
   describe "newer?/1" do
     test "orders HA's YYYY.M.P numerically, not as strings" do
-      assert Supported.newer?("2026.12.0")
-      assert Supported.newer?("2026.11.4")
       assert Supported.newer?("2027.1.0")
+      assert Supported.newer?("2026.12.1")
+      assert Supported.newer?("2027.2.0")
       refute Supported.newer?(@ceiling)
       refute Supported.newer?("2026.10.3")
       refute Supported.newer?("2026.9.0")
@@ -34,13 +34,13 @@ defmodule Vagus.Core.SupportedTest do
       refute Supported.newer?("2026.11.0b3")
       refute Supported.newer?("2026.11.0rc1")
       refute Supported.newer?("2026.11.0.dev20261101")
-      assert Supported.newer?("2026.12.0b0")
-      assert Supported.newer?("2026.12.0.dev20261105")
+      assert Supported.newer?("2027.1.0b0")
+      assert Supported.newer?("2027.1.0.dev20261105")
     end
 
     test "a zero-padded month still parses" do
       refute Supported.newer?("2026.07.3")
-      assert Supported.newer?("2026.012.0")
+      assert Supported.newer?("2027.01.0")
     end
 
     test "anything unparsable counts as newer, so it is refused" do
@@ -52,14 +52,14 @@ defmodule Vagus.Core.SupportedTest do
 
   describe "latest/2" do
     test "installed below the ceiling: the lesser of feed and ceiling" do
-      assert Supported.latest("2026.10.0", "2026.12.1") == @ceiling
+      assert Supported.latest("2026.10.0", "2027.1.1") == @ceiling
       assert Supported.latest("2026.10.0", "2026.10.2") == "2026.10.2"
-      assert Supported.latest(nil, "2026.12.1") == @ceiling
+      assert Supported.latest(nil, "2027.1.1") == @ceiling
     end
 
     test "installed at or above the ceiling: the installed version" do
-      assert Supported.latest(@ceiling, "2026.12.1") == @ceiling
-      assert Supported.latest("2026.12.0", "2026.12.1") == "2026.12.0"
+      assert Supported.latest(@ceiling, "2027.1.1") == @ceiling
+      assert Supported.latest("2027.1.0", "2027.1.1") == "2027.1.0"
     end
 
     test "an unknown feed stays unknown" do
@@ -70,27 +70,27 @@ defmodule Vagus.Core.SupportedTest do
 
   describe "held?/2" do
     test "needs a feed above the ceiling and above the installed version" do
-      assert Supported.held?("2026.10.0", "2026.12.1")
-      assert Supported.held?(@ceiling, "2026.12.1")
-      assert Supported.held?(nil, "2026.12.1")
+      assert Supported.held?("2026.10.0", "2027.1.1")
+      assert Supported.held?(@ceiling, "2027.1.1")
+      assert Supported.held?(nil, "2027.1.1")
     end
 
     test "an upstream rollback below the ceiling is not held" do
       refute Supported.held?(@ceiling, "2026.10.2")
-      refute Supported.held?("2026.12.0", "2026.10.2")
+      refute Supported.held?("2027.1.0", "2026.10.2")
       refute Supported.held?("2026.10.0", "2026.10.2")
     end
 
     test "a feed at or below the installed version is not held" do
-      refute Supported.held?("2026.12.1", "2026.12.1")
-      refute Supported.held?("2027.1.0", "2026.12.1")
+      refute Supported.held?("2027.1.1", "2027.1.1")
+      refute Supported.held?("2027.2.0", "2027.1.1")
     end
   end
 
   describe "permit/2" do
     test "refuses a target above the ceiling" do
-      assert Supported.permit("2026.12.0", "2026.10.0") ==
-               {:error, {:unsupported_core, "2026.12.0", @ceiling}}
+      assert Supported.permit("2027.1.0", "2026.10.0") ==
+               {:error, {:unsupported_core, "2027.1.0", @ceiling}}
 
       assert {:error, _} = Supported.permit("junk", "2026.10.0")
     end
@@ -98,7 +98,7 @@ defmodule Vagus.Core.SupportedTest do
     test "allows the ceiling, a downgrade, and the installed version" do
       assert Supported.permit(@ceiling, "2026.10.0") == :ok
       assert Supported.permit("2026.9.0", "2026.10.0") == :ok
-      assert Supported.permit("2026.12.0", "2026.12.0") == :ok
+      assert Supported.permit("2027.1.0", "2027.1.0") == :ok
     end
   end
 
@@ -106,9 +106,9 @@ defmodule Vagus.Core.SupportedTest do
     setup :unenforced
 
     test "clamps and refuses nothing" do
-      assert Supported.latest("2026.10.0", "2026.12.1") == "2026.12.1"
-      assert Supported.permit("2026.12.0", "2026.10.0") == :ok
-      refute Supported.held?("2026.10.0", "2026.12.1")
+      assert Supported.latest("2026.10.0", "2027.1.1") == "2027.1.1"
+      assert Supported.permit("2027.1.0", "2026.10.0") == :ok
+      refute Supported.held?("2026.10.0", "2027.1.1")
     end
 
     test "warns" do

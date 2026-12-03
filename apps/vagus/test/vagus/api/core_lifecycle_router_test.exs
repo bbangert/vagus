@@ -808,12 +808,12 @@ defmodule Vagus.API.CoreLifecycleRouterTest do
     end
 
     for {installed, feed, latest, available?} <- [
-          {"2026.10.0", "2026.12.1", @ceiling, true},
+          {"2026.10.0", "2027.1.1", @ceiling, true},
           {"2026.10.0", "2026.10.2", "2026.10.2", true},
-          {nil, "2026.12.1", @ceiling, false},
-          {@ceiling, "2026.12.1", @ceiling, false},
+          {nil, "2027.1.1", @ceiling, false},
+          {@ceiling, "2027.1.1", @ceiling, false},
           {@ceiling, @ceiling, @ceiling, false},
-          {"2026.12.0", "2027.1.0", "2026.12.0", false}
+          {"2027.1.0", "2027.2.0", "2027.1.0", false}
         ] do
       test "GET /core/info: installed #{inspect(installed)}, feed #{feed} -> version_latest #{latest}" do
         versions_with(unquote(installed), unquote(feed))
@@ -825,18 +825,18 @@ defmodule Vagus.API.CoreLifecycleRouterTest do
 
     for path <- ["/core/update", "/homeassistant/update"] do
       test "POST #{path} above the ceiling -> 400 naming both versions, Lifecycle untouched" do
-        versions_with("2026.10.0", "2026.12.1")
+        versions_with("2026.10.0", "2027.1.1")
 
         for body <- [
-              %{"version" => "2026.12.0"},
-              %{"version" => "2026.12.0", "background" => true}
+              %{"version" => "2027.1.0"},
+              %{"version" => "2027.1.0", "background" => true}
             ] do
           conn = post_(unquote(path), body)
 
           assert conn.status == 400
 
           assert json_body(conn)["message"] ==
-                   "Home Assistant Core 2026.12.0 is newer than this Vagus release was " <>
+                   "Home Assistant Core 2027.1.0 is newer than this Vagus release was " <>
                      "validated against (#{@ceiling}); update Vagus first"
         end
 
@@ -845,9 +845,9 @@ defmodule Vagus.API.CoreLifecycleRouterTest do
     end
 
     test "POST /core/update to the ceiling, a downgrade, or the installed version reaches Lifecycle" do
-      versions_with("2026.12.0", "2027.1.0")
+      versions_with("2027.1.0", "2027.2.0")
 
-      for version <- [@ceiling, "2026.9.0", "2026.12.0"] do
+      for version <- [@ceiling, "2026.9.0", "2027.1.0"] do
         conn = post_("/core/update", %{"version" => version})
         assert conn.status == 200
         assert_received {:core_lifecycle_call, :update, opts}
@@ -856,22 +856,22 @@ defmodule Vagus.API.CoreLifecycleRouterTest do
     end
 
     test "Lifecycle's own refusal maps to the same 400" do
-      versions_with("2026.10.0", "2026.12.1")
-      stub_response(:update, {:error, {:unsupported_core, "2026.12.1", @ceiling}})
+      versions_with("2026.10.0", "2027.1.1")
+      stub_response(:update, {:error, {:unsupported_core, "2027.1.1", @ceiling}})
 
       conn = post_("/core/update", %{})
 
       assert conn.status == 400
-      assert json_body(conn)["message"] =~ "Home Assistant Core 2026.12.1 is newer than"
+      assert json_body(conn)["message"] =~ "Home Assistant Core 2027.1.1 is newer than"
     end
 
     test "enforce: false lets it through and offers the raw feed" do
       Application.put_env(:vagus, Vagus.Core.Supported, enforce: false)
       on_exit(fn -> Application.delete_env(:vagus, Vagus.Core.Supported) end)
-      versions_with("2026.10.0", "2026.12.1")
+      versions_with("2026.10.0", "2027.1.1")
 
-      assert %{"version_latest" => "2026.12.1", "update_available" => true} = core_info()
-      assert post_("/core/update", %{"version" => "2026.12.0"}).status == 200
+      assert %{"version_latest" => "2027.1.1", "update_available" => true} = core_info()
+      assert post_("/core/update", %{"version" => "2027.1.0"}).status == 200
       assert_received {:core_lifecycle_call, :update, _opts}
     end
   end
