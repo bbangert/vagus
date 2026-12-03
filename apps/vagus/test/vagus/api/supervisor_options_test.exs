@@ -194,4 +194,78 @@ defmodule Vagus.API.SupervisorOptionsTest do
              }
     end
   end
+
+  describe "feature flags" do
+    @app_flags ~w(app_drop_net_raw app_reduced_capabilities)
+    @v2_flags ~w(supervisor_v2_api supervisor_websocket_v2_api)
+
+    defp flags(store), do: SupervisorOptions.feature_flags(store)
+
+    test "a new installation has the app capability flags on, the V2 ones off", %{path: path} do
+      store = start_store(path)
+
+      assert Map.take(flags(store), @app_flags) == Map.new(@app_flags, &{&1, true})
+      assert Map.take(flags(store), @v2_flags) == Map.new(@v2_flags, &{&1, false})
+      # Nothing is written until something is posted.
+      refute File.exists?(path)
+    end
+
+    test "an existing installation keeps them off until set", %{path: path} do
+      File.write!(path, Jason.encode!(%{"timezone" => "UTC"}))
+      store = start_store(path)
+
+      assert Enum.all?(Map.values(flags(store)), &(&1 == false))
+
+      :ok = SupervisorOptions.put(%{"feature_flags" => %{"app_drop_net_raw" => true}}, store)
+      assert flags(store)["app_drop_net_raw"]
+      refute flags(store)["app_reduced_capabilities"]
+    end
+
+    test "a new installation's defaults are saved with the first post and survive a restart",
+         %{path: path} do
+      store = start_store(path, :flags_first)
+      :ok = SupervisorOptions.put(%{"timezone" => "UTC"}, store)
+      stop_supervised!(:flags_first)
+
+      restarted = start_store(path, :flags_second)
+      assert Map.take(flags(restarted), @app_flags) == Map.new(@app_flags, &{&1, true})
+    end
+
+    test "a flag turned off stays off across a restart", %{path: path} do
+      store = start_store(path, :flags_off_first)
+      :ok = SupervisorOptions.put(%{"feature_flags" => %{"app_drop_net_raw" => false}}, store)
+      stop_supervised!(:flags_off_first)
+
+      restarted = start_store(path, :flags_off_second)
+      refute flags(restarted)["app_drop_net_raw"]
+      assert flags(restarted)["app_reduced_capabilities"]
+    end
+
+    test "the V2 flags and malformed values are never stored", %{path: path} do
+      File.write!(path, Jason.encode!(%{}))
+      store = start_store(path)
+
+      :ok =
+        SupervisorOptions.put(
+          %{"feature_flags" => %{"supervisor_v2_api" => true, "app_drop_net_raw" => "yes"}},
+          store
+        )
+
+      assert Enum.all?(Map.values(flags(store)), &(&1 == false))
+    end
+
+    test "a hand-edited file's wrongly typed flags are dropped", %{path: path} do
+      File.write!(path, Jason.encode!(%{"feature_flags" => %{"app_drop_net_raw" => "yes"}}))
+      store = start_store(path)
+
+      refute flags(store)["app_drop_net_raw"]
+    end
+
+    test "all off when the store is not running" do
+      assert Enum.all?(
+               Map.values(SupervisorOptions.feature_flags(:no_such_store)),
+               &(&1 == false)
+             )
+    end
+  end
 end

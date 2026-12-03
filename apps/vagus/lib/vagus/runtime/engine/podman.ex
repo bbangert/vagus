@@ -718,6 +718,7 @@ defmodule Vagus.Runtime.Engine.Podman do
       end),
       many("--device-cgroup-rule", spec.device_cgroup_rules),
       many("--cap-add", caps(spec)),
+      many("--cap-drop", dropped_caps(spec)),
       bool("--privileged", spec.privileged),
       # podman refuses an init binary outside a private PID namespace.
       bool("--init", spec.init == true and not pid_host?),
@@ -849,7 +850,15 @@ defmodule Vagus.Runtime.Engine.Podman do
 
   # A privileged container has every capability already.
   defp caps(%ContainerSpec{privileged: true} = spec), do: spec.cap_add
-  defp caps(spec), do: Enum.uniq((spec.cap_add || []) ++ @docker_caps)
+
+  defp caps(spec),
+    do: Enum.uniq((spec.cap_add || []) ++ @docker_caps) -- (spec.cap_drop || [])
+
+  # `cap_drop` names capabilities to take out of Docker's default set. Of
+  # those, podman grants only what `@docker_caps` does not list, so the rest
+  # are dropped by `caps/1` no longer adding them.
+  defp dropped_caps(%ContainerSpec{privileged: true}), do: []
+  defp dropped_caps(spec), do: (spec.cap_drop || []) -- @docker_caps
 
   # podman 6.1.4 has no recursive read-only bind (`rro` is refused), so
   # `ro` is the top mount only: what `read_only_non_recursive` asks for,
