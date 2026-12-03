@@ -150,6 +150,22 @@ defmodule Vagus.Core.ContainerTest do
              } in spec().mounts
     end
 
+    test "SUPERVISOR_SOCKET is absent with no API socket, so Core uses TCP" do
+      refute List.keymember?(spec().env, "SUPERVISOR_SOCKET", 0)
+    end
+
+    test "SUPERVISOR_SOCKET names the API socket, beside the TCP address and token" do
+      path = "/run/supervisor/api/supervisor.sock"
+
+      spec = spec("2026.7.0", supervisor_socket: path)
+
+      assert {"SUPERVISOR_SOCKET", path} in spec.env
+      assert {"SUPERVISOR_TOKEN", "test-token"} in spec.env
+      assert List.keymember?(spec.env, "SUPERVISOR", 0)
+      # A new env var is a spec change: Core is recreated once to pick it up.
+      refute spec.labels == spec().labels
+    end
+
     test "SUPERVISOR_CORE_API_SOCKET points at socket_path/0" do
       assert {"SUPERVISOR_CORE_API_SOCKET", Container.socket_path()} in spec().env
     end
