@@ -99,8 +99,9 @@ defmodule Vagus.MixProject do
       {:mqttx, "~> 0.13.0"},
 
       # Parses add-on `config.yaml` in the store (P2-T3). yamerl-backed;
-      # pulled into all targets since the store runs on-device.
-      {:yaml_elixir, "~> 2.11"},
+      # pulled into all targets since the store runs on-device. >= 2.13 caps
+      # alias expansion (GHSA-598v-rvxm-fcp8); store YAML is untrusted.
+      {:yaml_elixir, "~> 2.13"},
 
       # Allow Nerves.Runtime on host to support development, testing and CI.
       # See config/host.exs for usage.
