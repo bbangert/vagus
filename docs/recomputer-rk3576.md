@@ -17,7 +17,25 @@ hardware support table; this page covers only what Vagus adds.
 | Storage | eMMC only (`/dev/mmcblk0`, 512-byte sectors); data on `/dev/mmcblk0p5`. No UFS, no SPI NOR |
 | Network | `eth0` (GbE) and `wlan0` (WQ9201S, out-of-tree `wq_wlan`). The driver also creates `p2p0`, which Vagus leaves unconfigured. No `usb0` |
 | WiFi | WPA2-PSK and WPA3-SAE association both work |
+| Bluetooth | H4 over `/dev/ttyS4`, attached by Vagus once `wlan0` exists (see below) |
 | `machine` | `generic-aarch64` |
+
+### Bluetooth
+
+The WQ9201S's Bluetooth side is not a kernel-attached controller. The WiFi
+driver pushes the Bluetooth firmware, so `hci0` can only be attached after
+`wlan0` appears. `config/recomputer_rk3576.exs` sets
+`:bluetooth_uart_attach`, and `Vagus.Bluetooth` then runs
+
+```sh
+btattach -B /dev/ttyS4 -N -P h4 -S 1500000
+```
+
+as a supervised daemon ahead of `bluetoothd`. `hci0` exists only while it
+runs; if it exits, `bluetoothd` and the Improv group restart with it.
+`Vagus.Bluetooth.stop/1` stops it too, so on the agent-dev-board flavor a
+worker that takes over Bluetooth must attach the UART itself. Not yet run
+on the board.
 
 ## First install
 

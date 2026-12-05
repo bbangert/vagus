@@ -85,6 +85,32 @@ defmodule Vagus.BluetoothTest.Harness do
       state: state
     }
 
+  def attach(overrides \\ []) do
+    Keyword.merge(
+      [
+        tty: "/dev/ttyS4",
+        speed: 1_500_000,
+        protocol: "h4",
+        flow_control: false,
+        wait_for_interface: "wlan0"
+      ],
+      overrides
+    )
+  end
+
+  def ids(children), do: Enum.map(children, &Supervisor.child_spec(&1, []).id)
+
+  # Like received/0, but ends at `last` instead of on a quiet period, for
+  # sequences a supervisor runs asynchronously after a crash.
+  def received_until(last) do
+    receive do
+      ^last -> [last]
+      {kind, _id} = msg when kind in [:started, :stopped] -> [msg | received_until(last)]
+    after
+      5_000 -> flunk("never received #{inspect(last)}")
+    end
+  end
+
   def toggle_opts(name, tmp, overrides \\ []) do
     Keyword.merge(
       [
@@ -158,6 +184,140 @@ defmodule Vagus.BluetoothTest do
     test "the Recorder tail ids are the real Improv child ids" do
       assert Supervisor.child_spec(Vagus.Improv.supervisor_child(), []).id == Improv.Supervisor
       assert Supervisor.child_spec(Vagus.Improv.Reaper, []).id == Vagus.Improv.Reaper
+    end
+  end
+
+  describe "UART attach" do
+    # The unconfigured list, rebuilt here from Bluez itself rather than from
+    # the code under test.
+    defp bluez_slice(opts) do
+      {prefix, [bluetoothd | _clients]} =
+        Enum.split_while(Bluez.children(opts), &(not match?(%{id: :bluetoothd}, &1)))
+
+      prefix ++ [bluetoothd]
+    end
+
+    defp attach_spec(children), do: Enum.find(children, &match?(%{id: :bt_uart_attach}, &1))
+
+    test "unset, the child list is the Bluez slice and the Improv tail, unchanged" do
+      improv = [Vagus.Improv.supervisor_child(), Vagus.Improv.Reaper]
+
+      assert Bluetooth.children() == bluez_slice([]) ++ improv
+      assert Bluetooth.children(uart_attach: nil) == bluez_slice([]) ++ improv
+    end
+
+    test "set, btattach sits between BusReady and bluetoothd, nothing else moves" do
+      children = Bluetooth.children(uart_attach: attach(), btattach_path: "/x/btattach")
+      unset = ids(Bluetooth.children())
+      {before, [:bluetoothd | tail]} = Enum.split_while(unset, &(&1 != :bluetoothd))
+
+      assert ids(children) == before ++ [:bt_uart_attach, :bluetoothd | tail]
+      assert List.last(before) == Bluez.BusReady
+    end
+
+    test "builds the btattach command from the config, logged like bluetoothd" do
+      %{start: {MuonTrap.Daemon, :start_link, [path, args, opts]}} =
+        attach_spec(
+          Bluetooth.daemon_children(uart_attach: attach(), btattach_path: "/x/btattach")
+        )
+
+      assert path == "/x/btattach"
+      assert args == ["-B", "/dev/ttyS4", "-N", "-P", "h4", "-S", "1500000"]
+      assert opts[:stderr_to_stdout] == true
+      assert opts[:log_output] == :info
+      assert opts[:log_prefix] == "btattach: "
+      assert is_function(opts[:wait_for], 0)
+
+      %{start: {_, _, [_, args, _]}} =
+        attach_spec(
+          Bluetooth.daemon_children(
+            uart_attach: attach(flow_control: true, tty: "/dev/ttyS1", speed: 115_200),
+            btattach_path: "/x/btattach"
+          )
+        )
+
+      assert args == ["-B", "/dev/ttyS1", "-P", "h4", "-S", "115200"]
+    end
+
+    test "an attach exit restarts bluetoothd and the Improv tail, not the bus", ctx do
+      ids = ids(Bluetooth.children(uart_attach: attach(), btattach_path: "/x/btattach"))
+      name = start_tree(ctx, ids)
+      stack = Process.whereis(stack_name(name))
+
+      {_, attach, _, _} = List.keyfind(Supervisor.which_children(stack), :bt_uart_attach, 0)
+      Process.exit(attach, :kill)
+
+      assert received_until({:started, Vagus.Improv.Reaper}) == [
+               {:stopped, Vagus.Improv.Reaper},
+               {:stopped, Improv.Supervisor},
+               {:stopped, :bluetoothd},
+               {:started, :bt_uart_attach},
+               {:started, :bluetoothd},
+               {:started, Improv.Supervisor},
+               {:started, Vagus.Improv.Reaper}
+             ]
+    end
+
+    @tag :tmp_dir
+    test "btattach launches only once the interface is present", %{tmp_dir: tmp} do
+      test = self()
+      tty = Path.join(tmp, "ttyS4")
+      File.write!(tty, "")
+      fake = Path.join(tmp, "btattach")
+      File.write!(fake, "#!/bin/sh\nexec sleep 600\n")
+      File.chmod!(fake, 0o755)
+
+      spec =
+        attach_spec(
+          Bluetooth.daemon_children(
+            uart_attach: attach(tty: tty),
+            btattach_path: fake,
+            subscribe_present: fn ifname -> send(test, {:subscribed, self(), ifname}) end,
+            present?: fn _ifname -> false end
+          )
+        )
+
+      daemon = start_supervised!(spec)
+      assert_receive {:subscribed, waiter, "wlan0"}, 2_000
+      assert MuonTrap.Daemon.os_pid(daemon) == :error
+
+      ref = Process.monitor(waiter)
+      send(waiter, {VintageNet, ["interface", "wlan0", "present"], nil, true, %{}})
+      assert_receive {:DOWN, ^ref, :process, ^waiter, :normal}, 2_000
+
+      assert is_integer(MuonTrap.Daemon.os_pid(daemon))
+    end
+
+    @tag :tmp_dir
+    test "a gate that stays closed, or a missing tty, fails the launch", %{tmp_dir: tmp} do
+      import ExUnit.CaptureLog
+
+      Process.flag(:trap_exit, true)
+      fake = Path.join(tmp, "btattach")
+      File.write!(fake, "#!/bin/sh\nexec sleep 600\n")
+      File.chmod!(fake, 0o755)
+
+      start = fn attach, gate ->
+        %{start: {m, f, a}} =
+          attach_spec(
+            Bluetooth.daemon_children(
+              [uart_attach: attach, btattach_path: fake, subscribe_present: fn _ -> :ok end] ++
+                gate
+            )
+          )
+
+        {:ok, pid} = apply(m, f, a)
+        assert_receive {:EXIT, ^pid, {%RuntimeError{message: message}, _stack}}, 2_000
+        message
+      end
+
+      capture_log(fn ->
+        assert start.(attach(), present?: fn _ -> false end, uart_gate_timeout_ms: 20) =~
+                 "wlan0 not present after 20 ms"
+
+        assert start.(attach(tty: Path.join(tmp, "absent")), present?: fn _ -> true end) =~
+                 "absent does not exist"
+      end)
     end
   end
 
@@ -543,6 +703,63 @@ defmodule Vagus.BluetoothTest do
     after
       0 -> []
     end
+  end
+end
+
+defmodule Vagus.BluetoothUartAttachConfigTest do
+  # async: false — sets the global `:bluetooth_uart_attach` env.
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
+  import Vagus.BluetoothTest.Harness
+
+  setup do
+    on_exit(fn -> Application.delete_env(:vagus, :bluetooth_uart_attach) end)
+  end
+
+  defp stack_opts(extra) do
+    name = Module.concat(__MODULE__, "Sup#{System.unique_integer([:positive])}")
+
+    start_supervised!(
+      {Vagus.Bluetooth,
+       [
+         name: name,
+         dbus_daemon_path: __ENV__.file,
+         bluetoothd_path: __ENV__.file,
+         prepare_runtime: fn -> :ok end,
+         children: []
+       ] ++ extra}
+    )
+
+    {:ok, %{start: {_, _, [opts]}}} = :supervisor.get_childspec(name, Vagus.Bluetooth.Stack)
+    opts
+  end
+
+  test "unset, the Stack gets no attach keys" do
+    opts = stack_opts([])
+
+    refute Keyword.has_key?(opts, :uart_attach)
+    refute Keyword.has_key?(opts, :btattach_path)
+  end
+
+  test "the app env reaches the Stack, with the binary resolved like bluetoothd's" do
+    Application.put_env(:vagus, :bluetooth_uart_attach, attach())
+    opts = stack_opts(btattach_path: __ENV__.file)
+
+    assert opts[:uart_attach] == attach()
+    assert opts[:btattach_path] == __ENV__.file
+  end
+
+  test "a missing btattach drops the attach and keeps the rest" do
+    Application.put_env(:vagus, :bluetooth_uart_attach, attach())
+
+    log =
+      capture_log(fn ->
+        opts = stack_opts(btattach_path: "/nonexistent/btattach")
+        refute Keyword.has_key?(opts, :uart_attach)
+      end)
+
+    assert log =~ "/nonexistent/btattach missing"
   end
 end
 

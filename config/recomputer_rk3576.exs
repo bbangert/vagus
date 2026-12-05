@@ -30,3 +30,13 @@ config :vintage_net,
 # `:dsp_root` or `:dsp_arch`: the RKNPU is not a Hexagon DSP, so `Vagus.DSP`
 # reads this board as :unsupported.
 config :vagus, :machine, "generic-aarch64"
+
+# The WQ9201S's Bluetooth is plain H4 on UART4 and not attached by the kernel,
+# so `Vagus.Bluetooth` attaches it with `btattach`. The WiFi driver pushes the
+# Bluetooth firmware, which is why the attach waits for `wlan0`.
+config :vagus, :bluetooth_uart_attach,
+  tty: "/dev/ttyS4",
+  speed: 1_500_000,
+  protocol: "h4",
+  flow_control: false,
+  wait_for_interface: "wlan0"
