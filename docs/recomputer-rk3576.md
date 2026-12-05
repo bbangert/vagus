@@ -63,9 +63,57 @@ MaskROM read-back (`rl`) is only valid below LBA 65536 (32 MiB): past it the
 loader returns filler with a success exit code. Writes are not limited.
 
 After a raw image write `/data` is the image's 512 MiB, with the backup GPT
-in the middle of the disk. Nothing grows it on this board yet: the system's
-`ops.fw` has no `expand-data` task, so `Vagus.Provisioner`'s expand step
-cannot. 512 MiB does not hold the Home Assistant Core image.
+in the middle of the disk, too small for the Home Assistant Core image. The
+base system's `ops.fw` has an `expand-data` task that rewrites the GPT to the
+real disk size; it refuses a disk whose recorded `nerves_fw_layout` differs
+from the layout it was built with. On first boot, before pulling Core,
+`Vagus.Provisioner` runs `resize2fs` on `<rootdisk>p5` (a no-op unless an
+earlier boot already grew the partition), and, if more than 1 GiB lies past
+the partition, `fwup -t expand-data` and then a reboot. It skips the step when
+`/root` is not mounted from `<rootdisk>p5` or the disk's logical sector size is
+not 512.
+
+Measured: the task run by hand, then a reboot and online `resize2fs`, grew
+`/data` from 488 MiB to 56.1 GiB on the 58.2 GiB eMMC, with the loader areas
+byte-identical. Not measured: the Provisioner driving that step itself on a
+freshly raw-flashed image (the test board was already expanded when Vagus
+first booted).
+
+## Measured with Vagus
+
+Local build of this branch, stock flavor unless stated.
+
+- First boot: Vagus validated the firmware, `Vagus.Host` chose the `fast`
+  podman profile (8 GB), Core 2026.12.0 was pulled and the onboarding page
+  answered on port 80 about 3 minutes after boot (`:8123` redirects there).
+- Bluetooth: the supervised `btattach` ran, `hci0` came up and BlueZ listed LE
+  devices.
+- Supervisor API: `/os/info` reports board `recomputer_rk3576`;
+  `/network/info` lists `eth0` (primary, with the EEPROM MAC) and `wlan0`; the
+  WiFi access-point scan returned networks; `/hardware/info` lists the DRM,
+  RGA, MPP and dma-heap nodes.
+- Matter Server from the store started and Core connected to it.
+- The public
+  [`rockchip_probe`](https://github.com/bbangert/ha-bench-addons/tree/main/rockchip_probe)
+  bench app (0.2.0), installed from the store, passed 5/5. These are
+  capability results, not general performance claims.
+
+| Accelerator | Measured from an app |
+| --- | --- |
+| NPU | RKNPU driver 0.9.8 with `librknnrt` 2.3.2. The resnet18 reference returns the correct top-5, about 135 inferences per second in a loop |
+| GPU | Mali-G52, DDK g29p1. OpenGL ES 3.2 through GBM on `/dev/dri/card0` with no display connected |
+| Video (MPP) | Hardware H.264 (`h264d_vdpu383`) and H.265 (`h265d_vdpu383`) decode of the test clips, all 150 frames each; hardware H.264 encode |
+| RGA | `RGA_2_PRO`, librga 1.10.5. Letterbox conversion matches the CPU reference, about 2 ms |
+
+- The `agent-dev-board` flavor boots: firmware validated, Bluetooth up, the
+  orchestrator app running about a minute after boot.
+
+Not measured: joining WiFi through Home Assistant's network settings, BLE
+devices as seen in Home Assistant (Core was not onboarded), anything needing a
+browser (onboarding, the panel), HDMI output, SD card, USB devices, the OTA
+path from a released build (`/os/update`), and sustained or thermal load. The
+PCIe link to the RK1820 accelerator card in the M.2 slot does not come up and
+the card is not supported.
 
 ## Updates and recovery
 
