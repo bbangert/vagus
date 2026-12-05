@@ -34,8 +34,13 @@ btattach -B /dev/ttyS4 -N -P h4 -S 1500000
 as a supervised daemon ahead of `bluetoothd`. `hci0` exists only while it
 runs; if it exits, `bluetoothd` and the Improv group restart with it.
 `Vagus.Bluetooth.stop/1` stops it too, so on the agent-dev-board flavor a
-worker that takes over Bluetooth must attach the UART itself. Not yet run
-on the board.
+worker that takes over Bluetooth must attach the UART itself.
+
+Measured on the board: `btattach -B /dev/ttyS4 -N -P h4 -S 1500000` started
+after `wlan0` exists gives `hci0` (UART) with a real address, and
+`bluetoothd` (BlueZ 5.86) discovers LE devices. No rfkill step is needed.
+BlueZ up to at least 5.87 built against glibc >= 2.42 needs upstream commit
+`12f5eb726c6e` for `btattach -S`, which the system carries as a patch.
 
 ## First install
 

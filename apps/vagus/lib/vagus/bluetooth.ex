@@ -53,15 +53,20 @@ defmodule Vagus.Bluetooth do
   The stack then runs `btattach` (`:btattach_path`) as a `MuonTrap.Daemon`
   just before `bluetoothd`. `hci0` lives exactly as long as `btattach`, so
   under `:rest_for_one` its exit restarts `bluetoothd` and the Improv tail.
-  The daemon's `:wait_for` holds the launch, without blocking the Stack's
-  start, until `wait_for_interface` is present (the WiFi driver that loads
-  the controller's firmware creates it) and the tty exists; a gate still
-  closed after 60 s raises, and the restart waits again. A missing
-  `btattach` binary drops the attach with a warning and leaves the rest of
-  the stack as without it. Unset, the child list is
-  `Bluez.children/1`'s slice unchanged. `stop/1` takes `btattach` down with
-  the daemons, so a worker taking over `hci0` there must attach the UART
-  itself.
+  Ordering is restart coupling, not readiness: MuonTrap returns from init as
+  soon as `:wait_for` is set, so `bluetoothd` starts without `hci0` and
+  picks the adapter up when the attach completes.
+
+  The daemon's `:wait_for` waits, without blocking the Stack's start and
+  with no timeout, until `wait_for_interface` is present (the WiFi driver
+  that loads the controller's firmware creates it), then `:settle_ms`
+  (default 7 s) more. An attach that never becomes ready thus costs
+  Bluetooth only. The config is validated when read (required keys and
+  types, `tty` under `/dev/` and existing); a missing `btattach` binary or
+  any invalid config drops the attach with a warning and leaves the rest of
+  the stack as without it. Unset, the child list is `Bluez.children/1`'s
+  slice unchanged. `stop/1` takes `btattach` down with the daemons, so a
+  worker taking over `hci0` there must attach the UART itself.
   """
 
   use Supervisor
@@ -74,7 +79,13 @@ defmodule Vagus.Bluetooth do
   @default_bluetoothd "/usr/libexec/bluetooth/bluetoothd"
   @default_btattach "/usr/bin/btattach"
 
-  @uart_gate_timeout_ms 60_000
+  # The vendor's own script waits a few seconds after wlan0 before attaching.
+  # Above 6 s, a btattach that exits at once (busy tty, controller not ready)
+  # stays under the Stack's 10-restarts-in-60-s budget, so a broken controller
+  # costs Bluetooth, not the app.
+  @uart_settle_ms 7_000
+
+  @attach_required [:tty, :speed, :protocol, :flow_control, :wait_for_interface]
 
   # `:unknown` is an app whose process did not answer the listing: its
   # container may well be up, so it blocks like a started one. Any other
@@ -122,8 +133,10 @@ defmodule Vagus.Bluetooth do
     end
   end
 
-  # Only a configured attach adds keys, so an unconfigured board's Stack gets
-  # the same start args as before the option existed.
+  # Only a valid attach adds keys, so an unconfigured board's Stack gets the
+  # same start args as before the option existed. Validated here, once: an
+  # optional board shim must only ever degrade Bluetooth, never crash the
+  # Stack while its child specs are built.
   defp put_uart_attach(opts) do
     case Keyword.get_lazy(opts, :uart_attach, fn ->
            Application.get_env(:vagus, :bluetooth_uart_attach)
@@ -134,17 +147,46 @@ defmodule Vagus.Bluetooth do
       attach ->
         opts = Keyword.put_new(opts, :btattach_path, @default_btattach)
 
-        if File.exists?(opts[:btattach_path]) do
-          Keyword.put(opts, :uart_attach, attach)
-        else
-          Logger.warning(
-            "Vagus.Bluetooth: #{opts[:btattach_path]} missing; #{attach[:tty]} not attached"
-          )
+        case attach_error(attach, opts[:btattach_path]) do
+          nil ->
+            Keyword.put(opts, :uart_attach, attach)
 
-          Keyword.delete(opts, :uart_attach)
+          reason ->
+            Logger.warning("Vagus.Bluetooth: #{reason}; UART not attached")
+            Keyword.delete(opts, :uart_attach)
         end
     end
   end
+
+  defp attach_error(attach, btattach_path) do
+    cond do
+      not Keyword.keyword?(attach) ->
+        "invalid :bluetooth_uart_attach (not a keyword list)"
+
+      key = Enum.find(@attach_required, &(not attach_valid?(&1, attach[&1]))) ->
+        "invalid :bluetooth_uart_attach (#{key} missing or invalid)"
+
+      Keyword.has_key?(attach, :settle_ms) and not attach_valid?(:settle_ms, attach[:settle_ms]) ->
+        "invalid :bluetooth_uart_attach (settle_ms invalid)"
+
+      not File.exists?(btattach_path) ->
+        "#{btattach_path} missing"
+
+      not File.exists?(attach[:tty]) ->
+        "#{attach[:tty]} does not exist"
+
+      true ->
+        nil
+    end
+  end
+
+  # `/dev/` keeps btattach from parsing the tty as an option.
+  defp attach_valid?(:tty, v), do: is_binary(v) and String.starts_with?(v, "/dev/")
+  defp attach_valid?(:speed, v), do: is_integer(v) and v > 0
+  defp attach_valid?(:protocol, v), do: is_binary(v) and v =~ ~r/^[a-z0-9]+$/
+  defp attach_valid?(:flow_control, v), do: is_boolean(v)
+  defp attach_valid?(:wait_for_interface, v), do: is_binary(v) and v != ""
+  defp attach_valid?(:settle_ms, v), do: is_integer(v) and v >= 0
 
   @doc """
   Whether the firmware ships both daemons, which is what decides that this
@@ -208,6 +250,9 @@ defmodule Vagus.Bluetooth do
   def daemon_children(opts \\ []) do
     case Enum.split_while(Bluez.children(opts), &(child_id(&1) != :bluetoothd)) do
       {prefix, [bluetoothd | _clients]} ->
+        # Ordering couples restarts (a btattach death restarts bluetoothd); it
+        # is not readiness. bluetoothd starts without hci0 and picks it up
+        # once the attach completes.
         prefix ++ uart_attach_children(opts) ++ [bluetoothd]
 
       {_all, []} ->
@@ -265,23 +310,20 @@ defmodule Vagus.Bluetooth do
 
   # Runs in MuonTrap's wait process, which therefore owns the subscription.
   # Subscribing before the read means a transition between the two still
-  # arrives as a message.
+  # arrives as a message. The settle runs on every launch, relaunches
+  # included, which is what bounds the restart rate.
   defp await_uart(attach, opts) do
     ifname = Keyword.fetch!(attach, :wait_for_interface)
-    tty = Keyword.fetch!(attach, :tty)
-    timeout = Keyword.get(opts, :uart_gate_timeout_ms, @uart_gate_timeout_ms)
 
     Keyword.get(opts, :subscribe_present, &subscribe_present/1).(ifname)
 
     unless Keyword.get(opts, :present?, &present?/1).(ifname) do
       receive do
         {VintageNet, ["interface", ^ifname, "present"], _old, true, _meta} -> :ok
-      after
-        timeout -> raise "#{ifname} not present after #{timeout} ms; #{tty} not attached"
       end
     end
 
-    if File.exists?(tty), do: :ok, else: raise("#{tty} does not exist")
+    Process.sleep(Keyword.get(attach, :settle_ms, @uart_settle_ms))
   end
 
   # vintage_net is target-only (see Vagus.Improv for the pattern).
