@@ -2,7 +2,7 @@ defmodule VagusPlatform.MixProject do
   use Mix.Project
 
   @app :vagus_platform
-  @version "0.16.1"
+  @version "0.17.0"
   @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green, :recomputer_rk3576]
 
   def project do
