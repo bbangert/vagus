@@ -10,6 +10,10 @@ wrapped by `nerves_system_vagus`'s `recomputer_rk3576` target. Its README
 has the boot chain, the eMMC layout, the MaskROM loader file and the
 hardware support table; this page covers only what Vagus adds.
 
+![The reComputer RK3576 IO Board, top and bottom, labelled: RK3576 module, RK1820 card, Maskrom and Reset buttons, USB Type-C OTG port, DC IN, GbE, USB, HDMI, microSD, 40-pin header and the 12 V connector for the RK1820 fan](images/recomputer-rk3576-mainboard.webp)
+
+Image: Seeed Studio
+
 ## Hardware as Vagus uses it
 
 | | |
@@ -48,7 +52,8 @@ Over MaskROM with upstream `rkdeveloptool` (Debian's package lacks `cs`);
 no serial console is needed. Build the image from the firmware with
 `fwup -a -d recomputer.img -t complete -i vagus_recomputer_rk3576.fw`, then:
 
-1. Hold BOOT while applying power, with the Type-C OTG port cabled to the host.
+1. Hold the Maskrom (BOOT) button while applying power, with the USB Type-C
+   OTG port cabled to the host.
 2. `rkdeveloptool db <rk3576 loader>`
 3. Wait about 10 s, then `rkdeveloptool ld`. A `cs` sent sooner fails and
    writes nothing.
@@ -81,17 +86,21 @@ first booted).
 
 ## Measured with Vagus
 
-Local build of this branch, stock flavor unless stated.
+A local build of the commit that added the target, stock flavor unless
+stated; items marked 0.17.0 are from the released build.
 
 - First boot: Vagus validated the firmware, `Vagus.Host` chose the `fast`
   podman profile (8 GB), Core 2026.12.0 was pulled and the onboarding page
   answered on port 80 about 3 minutes after boot (`:8123` redirects there).
 - Bluetooth: the supervised `btattach` ran, `hci0` came up and BlueZ listed LE
-  devices.
+  devices. 0.17.0: the devices show up in Home Assistant.
 - Supervisor API: `/os/info` reports board `recomputer_rk3576`;
   `/network/info` lists `eth0` (primary, with the EEPROM MAC) and `wlan0`; the
   WiFi access-point scan returned networks; `/hardware/info` lists the DRM,
   RGA, MPP and dma-heap nodes.
+- 0.17.0: `/os/update` took the board from the local build to the released
+  build, which stayed validated across a further reboot. Home Assistant
+  onboarding was completed in a browser, and the user LED works.
 - Matter Server from the store started and Core connected to it.
 - The public
   [`rockchip_probe`](https://github.com/bbangert/ha-bench-addons/tree/main/rockchip_probe)
@@ -108,12 +117,17 @@ Local build of this branch, stock flavor unless stated.
 - The `agent-dev-board` flavor boots: firmware validated, Bluetooth up, the
   orchestrator app running about a minute after boot.
 
-Not measured: joining WiFi through Home Assistant's network settings, BLE
-devices as seen in Home Assistant (Core was not onboarded), anything needing a
-browser (onboarding, the panel), HDMI output, SD card, USB devices, the OTA
-path from a released build (`/os/update`), and sustained or thermal load. The
-PCIe link to the RK1820 accelerator card in the M.2 slot does not come up and
-the card is not supported.
+Not measured: joining WiFi through Home Assistant's network settings (the
+board was wired; association itself is covered in the hardware table), HDMI
+output, the panel, SD card, USB devices, sustained or thermal load, and the Provisioner
+growing `/data` on a freshly raw-flashed image.
+
+## RK1820 card
+
+Not supported: its PCIe link does not come up on this system. Its fan is fed
+from the IO board's always-on 12 V "Power Connector", so it runs whenever the
+board has power and nothing on the host can slow it; it ran the same on the
+factory image.
 
 ## Updates and recovery
 
