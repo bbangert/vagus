@@ -343,6 +343,84 @@ defmodule Vagus.BluetoothTest do
       assert System.monotonic_time(:millisecond) - start >= 300
     end
 
+    @tag :tmp_dir
+    @tag capture_log: true
+    test "a btattach that keeps exiting is relaunched once per settle and the tree survives",
+         %{tmp_dir: tmp} do
+      launches = Path.join(tmp, "launches")
+      fake = Path.join(tmp, "btattach")
+      File.write!(fake, "#!/bin/sh\ndate +%s%N >> #{launches}\nexit 1\n")
+      File.chmod!(fake, 0o755)
+
+      test = self()
+      started_at = System.monotonic_time(:millisecond)
+      settle_ms = 250
+      spec = gated_spec(tmp, [present?: fn _ -> true end], fake, settle_ms: settle_ms)
+
+      bluetoothd = %{
+        id: :bluetoothd,
+        start: {Vagus.BluetoothTest.Harness.Recorder, :start_link, [{:bluetoothd, test}]}
+      }
+
+      # Production is 10 restarts in 60 s against a 7 s settle. The supervisor
+      # stamps restarts in whole seconds, so a paced run puts at most
+      # (1 + 1) s / 250 ms + 1 = 9 in the window (production: 61 / 7 + 1 < 10),
+      # while an unpaced loop passes 9 within milliseconds.
+      sup =
+        start_supervised!(%{
+          id: :attach_sup,
+          type: :supervisor,
+          start:
+            {Supervisor, :start_link,
+             [[spec, bluetoothd], [strategy: :rest_for_one, max_restarts: 9, max_seconds: 1]]}
+        })
+
+      ref = Process.monitor(sup)
+      want = 5
+
+      # Long enough that an unpaced loop would have exhausted the budget.
+      until(fn ->
+        not Process.alive?(sup) or
+          (length(launch_times(launches)) >= want and
+             System.monotonic_time(:millisecond) - started_at >= 1_500)
+      end)
+
+      refute_received {:DOWN, ^ref, :process, ^sup, _}
+      times = launch_times(launches)
+      assert length(times) >= want
+
+      for {a, b} <- Enum.zip(times, tl(times)) do
+        assert b - a >= settle_ms * 1_000_000, "relaunched #{div(b - a, 1_000_000)} ms after exit"
+      end
+
+      assert Process.alive?(sup)
+
+      started = flush_count({:started, :bluetoothd})
+      stopped = flush_count({:stopped, :bluetoothd})
+      assert started >= length(times)
+      assert stopped >= length(times) - 1
+    end
+
+    defp launch_times(path) do
+      case File.read(path) do
+        {:ok, body} ->
+          for line <- String.split(body, "\n", trim: true),
+              {ns, ""} <- [Integer.parse(line)],
+              do: ns
+
+        {:error, :enoent} ->
+          []
+      end
+    end
+
+    defp flush_count(msg, n \\ 0) do
+      receive do
+        ^msg -> flush_count(msg, n + 1)
+      after
+        0 -> n
+      end
+    end
+
     defp gated_spec(tmp, gate, fake \\ nil, attach_opts \\ []) do
       fake = fake || Path.join(tmp, "btattach")
 
