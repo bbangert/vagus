@@ -1,7 +1,7 @@
 defmodule Vagus.MixProject do
   use Mix.Project
 
-  @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green]
+  @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green, :recomputer_rk3576]
 
   def project do
     [

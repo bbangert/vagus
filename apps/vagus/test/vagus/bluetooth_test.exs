@@ -51,10 +51,14 @@ defmodule Vagus.BluetoothTest.Harness do
          on_prepare.()
          send(test, :prepared)
        end,
-       children: Enum.map(ids, &%{id: &1, start: {Recorder, :start_link, [{&1, test}]}})}
+       children:
+         Enum.map(ids, fn
+           %{} = spec -> spec
+           id -> %{id: id, start: {Recorder, :start_link, [{id, test}]}}
+         end)}
     )
 
-    assert received() == [:prepared | Enum.map(ids, &{:started, &1})]
+    assert received() == [:prepared | for(id <- ids, is_atom(id), do: {:started, id})]
     name
   end
 
@@ -84,6 +88,49 @@ defmodule Vagus.BluetoothTest.Harness do
       },
       state: state
     }
+
+  def attach(overrides \\ []) do
+    Keyword.merge(
+      [
+        tty: "/dev/ttyS4",
+        speed: 1_500_000,
+        protocol: "h4",
+        flow_control: false,
+        wait_for_interface: "wlan0"
+      ],
+      overrides
+    )
+  end
+
+  # A bounded poll for state another process reaches asynchronously.
+  def until(fun, tries \\ 500) do
+    cond do
+      fun.() ->
+        :ok
+
+      tries == 0 ->
+        flunk("condition never held")
+
+      true ->
+        receive do
+        after
+          10 -> until(fun, tries - 1)
+        end
+    end
+  end
+
+  def ids(children), do: Enum.map(children, &Supervisor.child_spec(&1, []).id)
+
+  # Like received/0, but ends at `last` instead of on a quiet period, for
+  # sequences a supervisor runs asynchronously after a crash.
+  def received_until(last) do
+    receive do
+      ^last -> [last]
+      {kind, _id} = msg when kind in [:started, :stopped] -> [msg | received_until(last)]
+    after
+      5_000 -> flunk("never received #{inspect(last)}")
+    end
+  end
 
   def toggle_opts(name, tmp, overrides \\ []) do
     Keyword.merge(
@@ -158,6 +205,250 @@ defmodule Vagus.BluetoothTest do
     test "the Recorder tail ids are the real Improv child ids" do
       assert Supervisor.child_spec(Vagus.Improv.supervisor_child(), []).id == Improv.Supervisor
       assert Supervisor.child_spec(Vagus.Improv.Reaper, []).id == Vagus.Improv.Reaper
+    end
+  end
+
+  describe "UART attach" do
+    # The unconfigured list, rebuilt here from Bluez itself rather than from
+    # the code under test.
+    defp bluez_slice(opts) do
+      {prefix, [bluetoothd | _clients]} =
+        Enum.split_while(Bluez.children(opts), &(not match?(%{id: :bluetoothd}, &1)))
+
+      prefix ++ [bluetoothd]
+    end
+
+    defp attach_spec(children), do: Enum.find(children, &match?(%{id: :bt_uart_attach}, &1))
+
+    test "unset, the child list is the Bluez slice and the Improv tail, unchanged" do
+      improv = [Vagus.Improv.supervisor_child(), Vagus.Improv.Reaper]
+
+      assert Bluetooth.children() == bluez_slice([]) ++ improv
+      assert Bluetooth.children(uart_attach: nil) == bluez_slice([]) ++ improv
+    end
+
+    test "set, btattach sits between BusReady and bluetoothd, nothing else moves" do
+      children = Bluetooth.children(uart_attach: attach(), btattach_path: "/x/btattach")
+      unset = ids(Bluetooth.children())
+      {before, [:bluetoothd | tail]} = Enum.split_while(unset, &(&1 != :bluetoothd))
+
+      assert ids(children) == before ++ [:bt_uart_attach, :bluetoothd | tail]
+      assert List.last(before) == Bluez.BusReady
+    end
+
+    test "builds the btattach command from the config, logged like bluetoothd" do
+      %{start: {MuonTrap.Daemon, :start_link, [path, args, opts]}} =
+        attach_spec(
+          Bluetooth.daemon_children(uart_attach: attach(), btattach_path: "/x/btattach")
+        )
+
+      assert path == "/x/btattach"
+      assert args == ["-B", "/dev/ttyS4", "-N", "-P", "h4", "-S", "1500000"]
+      assert opts[:stderr_to_stdout] == true
+      assert opts[:log_output] == :info
+      assert opts[:log_prefix] == "btattach: "
+      assert is_function(opts[:wait_for], 0)
+
+      %{start: {_, _, [_, args, _]}} =
+        attach_spec(
+          Bluetooth.daemon_children(
+            uart_attach: attach(flow_control: true, tty: "/dev/ttyS1", speed: 115_200),
+            btattach_path: "/x/btattach"
+          )
+        )
+
+      assert args == ["-B", "/dev/ttyS1", "-P", "h4", "-S", "115200"]
+    end
+
+    test "an attach exit restarts bluetoothd and the Improv tail, not the bus", ctx do
+      ids = ids(Bluetooth.children(uart_attach: attach(), btattach_path: "/x/btattach"))
+      name = start_tree(ctx, ids)
+      stack = Process.whereis(stack_name(name))
+
+      {_, attach, _, _} = List.keyfind(Supervisor.which_children(stack), :bt_uart_attach, 0)
+      Process.exit(attach, :kill)
+
+      assert received_until({:started, Vagus.Improv.Reaper}) == [
+               {:stopped, Vagus.Improv.Reaper},
+               {:stopped, Improv.Supervisor},
+               {:stopped, :bluetoothd},
+               {:started, :bt_uart_attach},
+               {:started, :bluetoothd},
+               {:started, Improv.Supervisor},
+               {:started, Vagus.Improv.Reaper}
+             ]
+    end
+
+    @tag :tmp_dir
+    test "btattach launches only once the interface is present", %{tmp_dir: tmp} do
+      test = self()
+      tty = Path.join(tmp, "ttyS4")
+      File.write!(tty, "")
+      fake = Path.join(tmp, "btattach")
+      File.write!(fake, "#!/bin/sh\nexec sleep 600\n")
+      File.chmod!(fake, 0o755)
+
+      spec =
+        attach_spec(
+          Bluetooth.daemon_children(
+            uart_attach: attach(tty: tty, settle_ms: 0),
+            btattach_path: fake,
+            subscribe_present: fn ifname -> send(test, {:subscribed, self(), ifname}) end,
+            present?: fn _ifname -> false end
+          )
+        )
+
+      daemon = start_supervised!(spec)
+      assert_receive {:subscribed, waiter, "wlan0"}, 2_000
+      assert MuonTrap.Daemon.os_pid(daemon) == :error
+
+      ref = Process.monitor(waiter)
+      send(waiter, {VintageNet, ["interface", "wlan0", "present"], nil, true, %{}})
+      assert_receive {:DOWN, ^ref, :process, ^waiter, :normal}, 2_000
+
+      assert is_integer(MuonTrap.Daemon.os_pid(daemon))
+    end
+
+    @tag :tmp_dir
+    test "a gate that never opens leaves the daemon waiting, and bluetoothd untouched",
+         %{tmp_dir: tmp} = ctx do
+      Process.flag(:trap_exit, true)
+      %{start: {m, f, a}} = gated_spec(tmp, present?: fn _ -> false end)
+      {:ok, daemon} = apply(m, f, a)
+
+      refute_receive {:EXIT, ^daemon, _}, 300
+      assert MuonTrap.Daemon.os_pid(daemon) == :error
+
+      name = start_tree(ctx, tree_ids(gated_spec(tmp, present?: fn _ -> false end)))
+      stack = Process.whereis(stack_name(name))
+
+      refute_receive {:stopped, _}, 300
+      assert Process.whereis(stack_name(name)) == stack
+      assert {_, pid, _, _} = List.keyfind(Supervisor.which_children(stack), :bt_uart_attach, 0)
+      assert is_pid(pid)
+    end
+
+    @tag :tmp_dir
+    test "btattach launches only after the settle delay", %{tmp_dir: tmp} do
+      marker = Path.join(tmp, "launched")
+      fake = Path.join(tmp, "btattach")
+      File.write!(fake, "#!/bin/sh\ntouch #{marker}\nexec sleep 600\n")
+      File.chmod!(fake, 0o755)
+
+      spec = gated_spec(tmp, [present?: fn _ -> true end], fake, settle_ms: 300)
+      start = System.monotonic_time(:millisecond)
+      start_supervised!(spec)
+
+      until(fn -> File.exists?(marker) end)
+      assert System.monotonic_time(:millisecond) - start >= 300
+    end
+
+    @tag :tmp_dir
+    @tag capture_log: true
+    test "a btattach that keeps exiting is relaunched once per settle and the tree survives",
+         %{tmp_dir: tmp} do
+      launches = Path.join(tmp, "launches")
+      fake = Path.join(tmp, "btattach")
+      File.write!(fake, "#!/bin/sh\ndate +%s%N >> #{launches}\nexit 1\n")
+      File.chmod!(fake, 0o755)
+
+      test = self()
+      started_at = System.monotonic_time(:millisecond)
+      settle_ms = 250
+      spec = gated_spec(tmp, [present?: fn _ -> true end], fake, settle_ms: settle_ms)
+
+      bluetoothd = %{
+        id: :bluetoothd,
+        start: {Vagus.BluetoothTest.Harness.Recorder, :start_link, [{:bluetoothd, test}]}
+      }
+
+      # Production is 10 restarts in 60 s against a 7 s settle. The supervisor
+      # stamps restarts in whole seconds, so a paced run puts at most
+      # (1 + 1) s / 250 ms + 1 = 9 in the window (production: 61 / 7 + 1 < 10),
+      # while an unpaced loop passes 9 within milliseconds.
+      sup =
+        start_supervised!(%{
+          id: :attach_sup,
+          type: :supervisor,
+          start:
+            {Supervisor, :start_link,
+             [[spec, bluetoothd], [strategy: :rest_for_one, max_restarts: 9, max_seconds: 1]]}
+        })
+
+      ref = Process.monitor(sup)
+      want = 5
+
+      # Long enough that an unpaced loop would have exhausted the budget.
+      until(fn ->
+        not Process.alive?(sup) or
+          (length(launch_times(launches)) >= want and
+             System.monotonic_time(:millisecond) - started_at >= 1_500)
+      end)
+
+      refute_received {:DOWN, ^ref, :process, ^sup, _}
+      times = launch_times(launches)
+      assert length(times) >= want
+
+      for {a, b} <- Enum.zip(times, tl(times)) do
+        assert b - a >= settle_ms * 1_000_000, "relaunched #{div(b - a, 1_000_000)} ms after exit"
+      end
+
+      assert Process.alive?(sup)
+
+      started = flush_count({:started, :bluetoothd})
+      stopped = flush_count({:stopped, :bluetoothd})
+      assert started >= length(times)
+      assert stopped >= length(times) - 1
+    end
+
+    defp launch_times(path) do
+      case File.read(path) do
+        {:ok, body} ->
+          for line <- String.split(body, "\n", trim: true),
+              {ns, ""} <- [Integer.parse(line)],
+              do: ns
+
+        {:error, :enoent} ->
+          []
+      end
+    end
+
+    defp flush_count(msg, n \\ 0) do
+      receive do
+        ^msg -> flush_count(msg, n + 1)
+      after
+        0 -> n
+      end
+    end
+
+    defp gated_spec(tmp, gate, fake \\ nil, attach_opts \\ []) do
+      fake = fake || Path.join(tmp, "btattach")
+
+      unless File.exists?(fake) do
+        File.write!(fake, "#!/bin/sh\nexec sleep 600\n")
+        File.chmod!(fake, 0o755)
+      end
+
+      tty = Path.join(tmp, "ttyS4")
+      File.write!(tty, "")
+
+      attach_spec(
+        Bluetooth.daemon_children(
+          [
+            uart_attach: attach(Keyword.merge([tty: tty, settle_ms: 0], attach_opts)),
+            btattach_path: fake,
+            subscribe_present: fn _ -> :ok end
+          ] ++ gate
+        )
+      )
+    end
+
+    defp attach_child(stack),
+      do: List.keyfind(Supervisor.which_children(stack), :bt_uart_attach, 0)
+
+    defp tree_ids(spec) do
+      {before, [:bluetoothd | tail]} = Enum.split_while(daemon_ids(), &(&1 != :bluetoothd))
+      before ++ [spec, :bluetoothd | tail] ++ improv_ids()
     end
   end
 
@@ -270,6 +561,50 @@ defmodule Vagus.BluetoothTest do
       :atomics.put(up, 1, 0)
       assert :ok = Bluetooth.stop(opts)
       refute File.exists?(opts[:socket_path])
+    end
+
+    test "a launched attach daemon's OS pid is waited for", %{tmp_dir: tmp} = ctx do
+      name = start_tree(ctx, tree_ids(gated_spec(tmp, present?: fn _ -> true end)))
+      {_, daemon, _, _} = stack_name(name) |> Process.whereis() |> attach_child()
+      until(fn -> is_integer(MuonTrap.Daemon.os_pid(daemon)) end)
+      os_pid = MuonTrap.Daemon.os_pid(daemon)
+
+      test = self()
+      alive = fn p -> send(test, {:polled, p, true}) && false end
+      assert :ok = Bluetooth.stop(toggle_opts(name, tmp, proc_alive_fun: alive))
+
+      assert os_pid in Enum.map(polled(), &elem(&1, 0))
+    end
+
+    test "a gated attach daemon has no OS pid to wait for", %{tmp_dir: tmp} = ctx do
+      name = start_tree(ctx, tree_ids(gated_spec(tmp, present?: fn _ -> false end)))
+
+      test = self()
+      alive = fn p -> send(test, {:polled, p, true}) && false end
+      assert :ok = Bluetooth.stop(toggle_opts(name, tmp, proc_alive_fun: alive))
+
+      assert polled() |> Enum.map(&elem(&1, 0)) |> Enum.sort() ==
+               Enum.sort([fake_os_pid(:dbus_daemon), fake_os_pid(:bluetoothd)])
+    end
+
+    test "the default scan finds an orphaned btattach as the attach daemon",
+         %{tmp_dir: tmp} = ctx do
+      name = start_tree(ctx)
+      :ok = Bluetooth.stop(toggle_opts(name, tmp))
+      fake = Path.join(tmp, "btattach")
+      File.write!(fake, "#!/bin/sh\nwhile :; do sleep 1; done\n")
+      File.chmod!(fake, 0o755)
+
+      port = Port.open({:spawn_executable, fake}, [])
+      {:os_pid, os_pid} = Port.info(port, :os_pid)
+      on_exit(fn -> System.cmd("kill", ["-9", "#{os_pid}"], stderr_to_stdout: true) end)
+
+      opts =
+        name
+        |> toggle_opts(tmp, os_exit_timeout_ms: 100)
+        |> Keyword.delete(:live_daemons_fun)
+
+      assert {:error, {:still_running, :bt_uart_attach}} = Bluetooth.stop(opts)
     end
 
     test "the default scan finds a daemon this VM spawned, by name and ancestry",
@@ -543,6 +878,101 @@ defmodule Vagus.BluetoothTest do
     after
       0 -> []
     end
+  end
+end
+
+defmodule Vagus.BluetoothUartAttachConfigTest do
+  # async: false — sets the global `:bluetooth_uart_attach` env.
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
+  import Vagus.BluetoothTest.Harness
+
+  setup do
+    on_exit(fn -> Application.delete_env(:vagus, :bluetooth_uart_attach) end)
+  end
+
+  defp stack_opts(extra) do
+    name = Module.concat(__MODULE__, "Sup#{System.unique_integer([:positive])}")
+
+    start_supervised!(
+      {Vagus.Bluetooth,
+       [
+         name: name,
+         dbus_daemon_path: __ENV__.file,
+         bluetoothd_path: __ENV__.file,
+         prepare_runtime: fn -> :ok end,
+         children: []
+       ] ++ extra}
+    )
+
+    {:ok, %{start: {_, _, [opts]}}} = :supervisor.get_childspec(name, Vagus.Bluetooth.Stack)
+    opts
+  end
+
+  test "unset, the Stack gets no attach keys" do
+    opts = stack_opts([])
+
+    refute Keyword.has_key?(opts, :uart_attach)
+    refute Keyword.has_key?(opts, :btattach_path)
+  end
+
+  test "the app env reaches the Stack, with the binary resolved like bluetoothd's" do
+    Application.put_env(:vagus, :bluetooth_uart_attach, attach(tty: "/dev/null"))
+    opts = stack_opts(btattach_path: __ENV__.file)
+
+    assert opts[:uart_attach] == attach(tty: "/dev/null")
+    assert opts[:btattach_path] == __ENV__.file
+  end
+
+  for {name, overrides, reason} <- [
+        {"a missing key", [speed: nil], "speed missing or invalid"},
+        {"a non-boolean flow_control", [flow_control: "no"], "flow_control missing or invalid"},
+        {"a tty outside /dev", [tty: "-ttyS4"], "tty missing or invalid"},
+        {"a non-integer speed", [speed: "1500000"], "speed missing or invalid"},
+        {"a negative settle_ms", [settle_ms: -1], "settle_ms invalid"},
+        {"a tty that does not exist", [tty: "/dev/no-such-tty"],
+         "/dev/no-such-tty does not exist"}
+      ] do
+    test "#{name} drops the attach with one warning and keeps the rest" do
+      Application.put_env(
+        :vagus,
+        :bluetooth_uart_attach,
+        attach(Keyword.merge([tty: "/dev/null"], unquote(overrides)))
+      )
+
+      log =
+        capture_log(fn ->
+          opts = stack_opts(btattach_path: __ENV__.file)
+          refute Keyword.has_key?(opts, :uart_attach)
+        end)
+
+      assert log =~ unquote(reason)
+      assert length(String.split(log, "UART not attached")) == 2
+    end
+  end
+
+  test "a config that is not a keyword list drops the attach" do
+    Application.put_env(:vagus, :bluetooth_uart_attach, "ttyS4")
+
+    log =
+      capture_log(fn ->
+        refute Keyword.has_key?(stack_opts(btattach_path: __ENV__.file), :uart_attach)
+      end)
+
+    assert log =~ "not a keyword list"
+  end
+
+  test "a missing btattach drops the attach and keeps the rest" do
+    Application.put_env(:vagus, :bluetooth_uart_attach, attach(tty: "/dev/null"))
+
+    log =
+      capture_log(fn ->
+        opts = stack_opts(btattach_path: "/nonexistent/btattach")
+        refute Keyword.has_key?(opts, :uart_attach)
+      end)
+
+    assert log =~ "/nonexistent/btattach missing"
   end
 end
 
