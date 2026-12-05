@@ -3,7 +3,7 @@ defmodule VagusPlatform.MixProject do
 
   @app :vagus_platform
   @version "0.16.1"
-  @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green]
+  @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green, :recomputer_rk3576]
 
   def project do
     [
@@ -80,6 +80,11 @@ defmodule VagusPlatform.MixProject do
        path: "../../../nerves_system_vagus/ha_green",
        runtime: false,
        targets: :ha_green,
+       nerves: [compile: true]},
+      {:nerves_system_recomputer_rk3576,
+       path: "../../../nerves_system_vagus/recomputer_rk3576",
+       runtime: false,
+       targets: :recomputer_rk3576,
        nerves: [compile: true]}
     ]
   end

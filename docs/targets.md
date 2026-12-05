@@ -9,6 +9,7 @@ boards were added alongside `rpi3_64`, not as replacements for it.
 | `dragon_q6a` | Radxa Dragon Q6A (QCS6490) | 7.2.10 | `/data` swapfile + zswap (UFS/NVMe root) | EDK2 UEFI → GRUB arm64-efi → A/B | `generic-aarch64` |
 | `rubik_pi3` | Thundercomm Rubik Pi 3 (QCS6490) | 7.2.10 (mainline) | `/data` swapfile + zswap (UFS root) | PBL → XBL (SPI NOR) → EDK2 UEFI → GRUB (ESP on UFS) → kernel | `generic-aarch64` |
 | `ha_green` | Home Assistant Green (RK3566) | 6.1 (Rockchip vendor) | zram (eMMC root, `mmcblk*`) | stock first stage → U-Boot (SD or eMMC) → A/B; see [ha-green.md](ha-green.md) | `green` |
+| `recomputer_rk3576` | Seeed reComputer RK3576 Module Dev Kit | 6.1 (Rockchip vendor) | zram (eMMC root, `mmcblk*`) | BootROM → idbloader → mainline U-Boot (eMMC) → A/B; see [recomputer-rk3576.md](recomputer-rk3576.md) | `generic-aarch64` |
 
 Swap is configured at boot by `Vagus.Host.Swap` based on the root medium: `mmcblk*` roots get zram (sized at 50% of RAM with LZ4 compression and `vm.swappiness=150`/`vm.page-cluster=0`), while `sd*`/`nvme*`/`vd*` roots use `/data/swapfile` (33% of RAM, clamped to 1–4 GiB, with zswap and `vm.swappiness=10`). The kernel builds both backends on every target but activates neither by default, so a board running a vagus release without `Vagus.Host.Swap` has no swap at all. The swapfile counts toward `/host/disks/default/usage` (the same `df -k /data` figure as on HAOS), but never appears in add-on backups — they tar per-add-on data directories, not `/data` wholesale.
 
@@ -110,6 +111,7 @@ Everything else (`/data/vagus/*` paths, `:engine`, `:addon_data_root`,
 | `dragon_q6a` | `eth0` (RTL8125 2.5 GbE), `wlan0` (onboard AIC8800D80) — **no `usb0`**: the USB-C port is power-only; the OTG-capable controller (`usb_1`, the blue USB-A 3.x port, also the EDL port) is wired `dr_mode = "host"`, and a gadget there would cost the only SuperSpeed host port |
 | `rubik_pi3` | `eth0` (USB3-attached ASIX AX88179B, `ax88179_178a`, behind a UPD720201 USB3 controller), `wlan0` (AMPAK AP6256/BCM43456-class SDIO, `brcmfmac`) — **no `usb0`**, the board has no USB gadget controller |
 | `ha_green` | `eth0` only — no `wlan0` (no WiFi) and no `usb0` (host-only USB); see [ha-green.md](ha-green.md) |
+| `recomputer_rk3576` | `eth0` (GMAC0 + RTL8211F GbE), `wlan0` (WQ9201S, out-of-tree `wq_wlan`; its `p2p0` is left unconfigured) — no `usb0` |
 
 ### Why `generic-aarch64` for the Q6A and the Rubik Pi 3
 
@@ -223,8 +225,8 @@ VAGUS_FLAVOR=agent-dev-board NERVES_FW_MISC=agent-dev-board \
 ```
 
 CI publishes `vagus_dragon_q6a-agent.fw`, `vagus_rubik_pi3-agent.fw`,
-`vagus_rock_4d-agent.fw` and `vagus_ha_green-agent.fw` next to the stock
-assets; rpi3_64 is not built with the flavor.
+`vagus_rock_4d-agent.fw`, `vagus_ha_green-agent.fw` and
+`vagus_recomputer_rk3576-agent.fw` next to the stock assets; rpi3_64 is not built with the flavor.
 
 OTA: the updater matches `vagus_<platform>-agent.fw` when running the flavor,
 so flavors never cross over. Returning a board to stock is a manual `fwup`
