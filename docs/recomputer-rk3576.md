@@ -10,7 +10,7 @@ wrapped by `nerves_system_vagus`'s `recomputer_rk3576` target. Its README
 has the boot chain, the eMMC layout, the MaskROM loader file and the
 hardware support table; this page covers only what Vagus adds.
 
-![The reComputer RK3576 IO Board, top and bottom, labelled: RK3576 module, RK1820 card, Maskrom and Reset buttons, USB Type-C OTG port, DC IN, GbE, USB, HDMI, microSD, 40-pin header and the 12 V connector for the RK1820 fan](images/recomputer-rk3576-mainboard.webp)
+![The reComputer RK3576 IO Board, top and bottom, labelled: RK3576 module, RK1820 card, Maskrom and Reset buttons, USB Type-C OTG port, DC IN, GbE, USB, HDMI, microSD, 40-pin header and the 12 V connector for the RK1820 card's power lead](images/recomputer-rk3576-mainboard.webp)
 
 Image: Seeed Studio
 
@@ -124,10 +124,27 @@ growing `/data` on a freshly raw-flashed image.
 
 ## RK1820 card
 
-Not supported: its PCIe link does not come up on this system. Its fan is fed
-from the IO board's always-on 12 V "Power Connector", so it runs whenever the
-board has power and nothing on the host can slow it; it ran the same on the
-factory image.
+Link and manual bring-up work; not integrated.
+
+The card's 2-pin lead goes to the IO board's 12 V "Power Connector" and is the
+card's power supply. With it plugged in, the PCIe link comes up Gen2 x1 about
+6 s into boot and the card enumerates as `0000:01:00.0 [1d87:182a]`; unplugged,
+the kernel logs "PCIe Link Fail, LTSSM is 0x3".
+
+The host driver `pcie-rkep` is in the image as a module but does not load by
+itself; `modprobe pcie-rkep` creates `/dev/pcie-rkep-0000:01:00.0`. The card
+also needs Rockchip's RKNN3 runtime v1.2.0 (card firmware, `pcie_upgrade_tool`,
+`rknn3_transfer_proxy`, `librknn3_api`), which is not part of this system or
+its releases: Rockchip publishes it without a redistribution licence. Run by
+hand on the board, pushing the firmware and then starting the proxy brought the
+card to `rknn-smi` as Online, Health OK, RM1820MC0-F, 2560 MB memory. The
+firmware has to be pushed again after every power-on.
+
+Until the firmware is loaded the card's fan runs at full speed; once loaded,
+the card's firmware controls it (0 % duty at 25 C, and the fan stopped). The
+system's `pwm-fan` header is unrelated.
+
+Not done: no inference has been run on the card, and nothing starts it at boot.
 
 ## Updates and recovery
 
