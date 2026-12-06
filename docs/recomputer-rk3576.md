@@ -113,6 +113,7 @@ stated; items marked 0.17.0 are from the released build.
 | GPU | Mali-G52, DDK g29p1. OpenGL ES 3.2 through GBM on `/dev/dri/card0` with no display connected |
 | Video (MPP) | Hardware H.264 (`h264d_vdpu383`) and H.265 (`h265d_vdpu383`) decode of the test clips, all 150 frames each; hardware H.264 encode |
 | RGA | `RGA_2_PRO`, librga 1.10.5. Letterbox conversion matches the CPU reference, about 2 ms |
+| RK1820 card | Eight-core NPU on PCIe via the `rk1820` app; YOLOX-s 640 runs in 34 ms per core (see below) |
 
 - The `agent-dev-board` flavor boots: firmware validated, Bluetooth up, the
   orchestrator app running about a minute after boot.
@@ -124,27 +125,48 @@ growing `/data` on a freshly raw-flashed image.
 
 ## RK1820 card
 
-Link and manual bring-up work; not integrated.
-
 The card's 2-pin lead goes to the IO board's 12 V "Power Connector" and is the
-card's power supply. With it plugged in, the PCIe link comes up Gen2 x1 about
-6 s into boot and the card enumerates as `0000:01:00.0 [1d87:182a]`; unplugged,
-the kernel logs "PCIe Link Fail, LTSSM is 0x3".
+card's power supply. Unplugged, the kernel logs "PCIe Link Fail, LTSSM is 0x3"
+and the card is absent.
 
-The host driver `pcie-rkep` is in the image as a module but does not load by
-itself; `modprobe pcie-rkep` creates `/dev/pcie-rkep-0000:01:00.0`. The card
-also needs Rockchip's RKNN3 runtime v1.2.0 (card firmware, `pcie_upgrade_tool`,
-`rknn3_transfer_proxy`, `librknn3_api`), which is not part of this system or
-its releases: Rockchip publishes it without a redistribution licence. Run by
-hand on the board, pushing the firmware and then starting the proxy brought the
-card to `rknn-smi` as Online, Health OK, RM1820MC0-F, 2560 MB memory. The
-firmware has to be pushed again after every power-on.
+With the card present (PCI `1d87:182a`) the system image loads the host driver
+`pcie-rkep` about 6 s into boot, creating `/dev/pcie-rkep-0000:01:00.0`. This
+needs the system release that follows `nerves_system_recomputer_rk3576`
+v0.1.0. Everything else comes from the
+[`vagus-rk1820`](https://github.com/bbangert/vagus-rk1820) app repository: add
+it in the app store, install "RK1820 accelerator" (`rk1820`) and start it; it
+starts on every boot. It runs unprivileged with host networking and access to
+the card's device node only. Its README has the details.
 
-Until the firmware is loaded the card's fan runs at full speed; once loaded,
-the card's firmware controls it (0 % duty at 25 C, and the fan stopped). The
+The app contains no Rockchip files. At first start it downloads Rockchip's
+RKNN3 runtime package v1.2.0 from Rockchip's public share on the board (or
+uses a copy placed in its config folder), checks it against pinned SHA-256
+hashes, pushes the card firmware when the card needs it (after every boot),
+runs Rockchip's proxy and publishes the matching client library at
+`/share/rk1820/current/lib`. Rockchip publishes the package without a
+redistribution licence, which is why Vagus does not ship it. After a reboot the
+card was Online and healthy about 40 s into boot with no manual step.
+
+Client apps need `host_network: true`, `devices: ["/dev/dma_heap/system"]`,
+`map: [{type: share, read_only: true}]` and
+`LD_LIBRARY_PATH=/share/rk1820/current/lib`, in an image with glibc 2.17 or
+newer and libstdc++ (the library does not load on musl images such as
+Alpine). Models must be converted with
+RKNN3-Toolkit 1.2.0; RKNN2 models for the on-chip NPU do not load. The proxy
+listens on loopback TCP ports and abstract unix sockets in the host network
+namespace without authentication, so every host-network app on the board can
+use the card.
+
+The card's fan runs at full speed from power-on until the app has pushed the
+firmware; after that the card's firmware controls it (0 % duty at 25-38 C). The
 system's `pwm-fan` header is unrelated.
 
-Not done: no inference has been run on the card, and nothing starts it at boot.
+Measured on one NPU core (model run time): MobileNetV2 3.1 ms, YOLOX-s 640
+34 ms, YOLOv9-s 640 30 ms, YOLOv9-m 640 69 ms. The card has eight cores; eight
+YOLOX-s clients at once, one core each, ran at 40-43 ms each (about 143
+passes/s in total). A model's core count is fixed at conversion. Not measured:
+accuracy on the card, booting with the card removed, and unplugging the lead
+while running.
 
 ## Updates and recovery
 
