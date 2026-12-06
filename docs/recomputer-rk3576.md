@@ -149,7 +149,9 @@ card was Online and healthy about 40 s into boot with no manual step.
 
 Client apps need `host_network: true`, `devices: ["/dev/dma_heap/system"]`,
 `map: [{type: share, read_only: true}]` and
-`LD_LIBRARY_PATH=/share/rk1820/current/lib`. Models must be converted with
+`LD_LIBRARY_PATH=/share/rk1820/current/lib`, in an image with glibc 2.17 or
+newer and libstdc++ (the library does not load on musl images such as
+Alpine). Models must be converted with
 RKNN3-Toolkit 1.2.0; RKNN2 models for the on-chip NPU do not load. The proxy
 listens on loopback TCP ports and abstract unix sockets in the host network
 namespace without authentication, so every host-network app on the board can
