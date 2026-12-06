@@ -131,8 +131,9 @@ and the card is absent.
 
 With the card present (PCI `1d87:182a`) the system image loads the host driver
 `pcie-rkep` about 6 s into boot, creating `/dev/pcie-rkep-0000:01:00.0`. This
-needs the system release that follows `nerves_system_recomputer_rk3576`
-v0.1.0. Everything else comes from the
+needs `nerves_system_recomputer_rk3576` v0.1.1 or later (Vagus 0.17.1); the
+kernel there also carries Rockchip's reset-locking fix for the driver.
+Boards without the card are unaffected. Everything else comes from the
 [`vagus-rk1820`](https://github.com/bbangert/vagus-rk1820) app repository: add
 it in the app store, install "RK1820 accelerator" (`rk1820`) and start it; it
 starts on every boot. It runs unprivileged with host networking and access to
