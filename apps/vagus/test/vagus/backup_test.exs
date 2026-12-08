@@ -7,6 +7,7 @@ defmodule Vagus.BackupTest do
   import Vagus.TestSupport.BackupData, only: [expand: 1]
 
   alias Vagus.Backup
+  alias Vagus.TestSupport.TarBomb
 
   setup do
     root = Path.join(System.tmp_dir!(), "vagus-bk-test-#{System.unique_integer([:positive])}")
@@ -385,6 +386,21 @@ defmodule Vagus.BackupTest do
     outer = build_tar([{~c"./evil.tar.gz", inner}], compressed: false)
 
     assert {:error, {:unsafe_path, "data/../escape.txt"}} = Backup.extract_addon(outer, "evil")
+  end
+
+  test "extract counts what writing the tree out needs, and reads a pre-POSIX directory" do
+    inner =
+      TarBomb.member("./addon.json", "0", "{}") <>
+        TarBomb.member("./data/old/", <<0>>, "") <>
+        TarBomb.member("./data/old/f", "0", String.duplicate("x", 5_000)) <>
+        TarBomb.member("./data/e", "0", "") <> TarBomb.trailer()
+
+    outer = build_tar([{~c"./x.tar.gz", :zlib.gzip(inner)}], compressed: false)
+
+    assert {:ok, %{needs: %{inodes: 3, bytes: 16_384}}} =
+             result = Backup.extract_addon(outer, "x")
+
+    assert {:ok, %{dirs: [{"old", 0o644}], data: [{"old/f", _}, {"e", ""}]}} = expand(result)
   end
 
   # Upstream writes app tars with Python's `tarfile` (pax by default): the

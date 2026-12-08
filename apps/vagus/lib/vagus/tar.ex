@@ -13,8 +13,12 @@ defmodule Vagus.Tar do
   Anything else is an error rather than a skipped member, so a caller always
   sees the whole archive: sparse members, unknown typeflags, a bad checksum,
   a size past the end, a malformed number or pax record, a name that is
-  empty, not UTF-8, holds a NUL or is over `@max_name` bytes, a missing
-  end-of-archive block.
+  empty, holds a NUL or is over `@max_name` bytes, an extension header with
+  no member after it, a missing end-of-archive block, anything but zeros
+  after it.
+
+  Names are the archive's bytes, UTF-8 or not: a filesystem name is bytes,
+  and Python's `tarfile` stores a name that is not UTF-8 as it found it.
   """
 
   import Bitwise
@@ -56,21 +60,29 @@ defmodule Vagus.Tar do
     end
   end
 
-  # A lone zero block before the end is accepted, as `:erl_tar` and
-  # `tarfile` do; anything else after one is not an archive end.
+  # Writers pad past the end-of-archive block with zeros (Python and GNU tar
+  # to a 10 KiB record); anything else there is data nothing would read, so
+  # it is refused rather than ignored. A lone zero block at the very end is
+  # accepted, as `:erl_tar` and `tarfile` do.
   defp finish(_tar, _pos, ext, _acc) when map_size(ext) > 0, do: fail(:truncated)
 
   defp finish(tar, pos, _ext, acc) do
-    case block(tar, pos + @block) do
-      @zero_block -> {:ok, acc}
-      :eof -> {:ok, acc}
-      _block -> fail(:bad_end_of_archive)
-    end
+    tail = binary_part(tar, pos, byte_size(tar) - pos)
+
+    if rem(byte_size(tail), @block) == 0 and zeros?(tail),
+      do: {:ok, acc},
+      else: fail(:bad_end_of_archive)
   end
+
+  defp zeros?(<<@zero_block, rest::binary>>), do: zeros?(rest)
+  defp zeros?(<<>>), do: true
+  defp zeros?(_tail), do: false
 
   defp member(tar, pos, %{type: ?x, size: size}, ext, acc, fun) do
     {payload, next} = payload(tar, pos, size, @max_pax)
-    walk(tar, next, pax(payload, ext), acc, fun)
+    # Pending even with no key this reads, so one with no member after it
+    # is still a truncation.
+    walk(tar, next, Map.put(pax(payload, ext), :pending, true), acc, fun)
   end
 
   # `:erl_tar` ignores global headers; one that renames or resizes members
@@ -84,17 +96,19 @@ defmodule Vagus.Tar do
   defp member(tar, pos, %{type: type, size: size}, ext, acc, fun) when type in [?L, ?K] do
     {payload, next} = payload(tar, pos, size, @max_name + 1)
     [value | _] = :binary.split(payload, <<0>>)
-    walk(tar, next, Map.put(ext, if(type == ?L, do: :path, else: :linkpath), value), acc, fun)
+    key = if type == ?L, do: :path, else: :linkpath
+    walk(tar, next, Map.merge(ext, %{key => value, pending: true}), acc, fun)
   end
 
   defp member(tar, pos, header, ext, acc, fun) do
-    type = type(header.type)
+    name = name(Map.get(ext, :path, header.name))
+    type = type(header.type, name)
     size = if type in [:directory, :symlink, :link], do: 0, else: Map.get(ext, :size, header.size)
     if type in [:char, :block, :fifo] and size != 0, do: fail(:device_with_data)
     {content, next} = payload(tar, pos, size, :infinity)
 
     entry = %{
-      name: name(Map.get(ext, :path, header.name)),
+      name: name,
       type: type,
       mode: header.mode,
       linkname: Map.get(ext, :linkpath, header.linkname),
@@ -107,21 +121,25 @@ defmodule Vagus.Tar do
     end
   end
 
-  defp type(t) when t in [?0, 0, ?7], do: :regular
-  defp type(?1), do: :link
-  defp type(?2), do: :symlink
-  defp type(?3), do: :char
-  defp type(?4), do: :block
-  defp type(?5), do: :directory
-  defp type(?6), do: :fifo
-  defp type(?S), do: fail(:sparse)
-  defp type(t), do: fail({:unsupported_type, <<t>>})
+  # Pre-POSIX writers had no directory typeflag: a NUL one on a name
+  # ending in `/` is a directory, as `tarfile` and GNU tar read it.
+  # (`:erl_tar` reads a regular file, which a restore cannot write there.)
+  defp type(0, name), do: if(String.ends_with?(name, "/"), do: :directory, else: :regular)
+  defp type(t, _name) when t in [?0, ?7], do: :regular
+  defp type(?1, _name), do: :link
+  defp type(?2, _name), do: :symlink
+  defp type(?3, _name), do: :char
+  defp type(?4, _name), do: :block
+  defp type(?5, _name), do: :directory
+  defp type(?6, _name), do: :fifo
+  defp type(?S, _name), do: fail(:sparse)
+  defp type(t, _name), do: fail({:unsupported_type, <<t>>})
 
   defp name(name) do
     cond do
       name == "" -> fail(:bad_name)
       byte_size(name) > @max_name -> fail(:name_too_long)
-      not String.valid?(name) or String.contains?(name, <<0>>) -> fail(:bad_name)
+      String.contains?(name, <<0>>) -> fail(:bad_name)
       true -> name
     end
   end
@@ -153,6 +171,11 @@ defmodule Vagus.Tar do
       end
 
     name = cstring(name)
+
+    # A prefix only ever continues a relative name. `:erl_tar` let an
+    # absolute one replace the prefix; read either way it is not a name
+    # an archive of a data dir can hold.
+    if prefix != "" and String.starts_with?(name, "/"), do: fail(:bad_name)
 
     %{
       name: if(prefix == "", do: name, else: prefix <> "/" <> name),

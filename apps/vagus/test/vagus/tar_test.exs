@@ -124,6 +124,27 @@ defmodule Vagus.TarTest do
     assert z == String.duplicate("z", 300)
   end
 
+  # `:erl_tar` refuses most such names and turns the rest into charlists
+  # with the field's NUL padding in them, which no restore could write.
+  test "a name that is not UTF-8 is read as its bytes, in every header form" do
+    raw = <<"data/caf", 0xE9>>
+
+    for tar <- [
+          member(raw, "0", "x"),
+          member("././@LongLink", "L", raw <> <<0>>) <> member("short", "0", "x"),
+          member("p", "x", pax([{"hdrcharset", "BINARY"}, {"path", raw}])) <>
+            member("short", "0", "x")
+        ] do
+      assert {:ok, [%{name: ^raw, content: "x"}]} = walk(tar <> trailer())
+    end
+  end
+
+  # Unlike `:erl_tar`, which reads a regular file there.
+  test "a NUL typeflag on a name ending in / is a pre-POSIX directory" do
+    tar = member("data/old/", <<0>>, "") <> member("data/old", <<0>>, "f") <> trailer()
+    assert {:ok, [%{type: :directory}, %{type: :regular, content: "f"}]} = walk(tar)
+  end
+
   describe "fails closed" do
     test "on a long-name payload past PATH_MAX, before reading it" do
       assert {:error, {:tar, :header_too_long}} =
@@ -213,27 +234,62 @@ defmodule Vagus.TarTest do
       end
     end
 
-    test "on a name that is not UTF-8, holds a NUL or is empty" do
-      assert {:error, {:tar, :bad_name}} = walk(member(<<"a", 0xFF>>, "0", "x") <> trailer())
-
+    test "on a name that holds a NUL or is empty" do
       nul = member("p", "x", pax([{"path", "data/a\0b"}])) <> member("a", "0", "x")
       assert {:error, {:tar, :bad_name}} = walk(nul <> trailer())
       assert {:error, {:tar, :bad_name}} = walk(member("", "0", "x") <> trailer())
     end
 
-    test "on data after the end-of-archive block" do
-      tar = member("a", "0", "x") <> String.duplicate(<<0>>, 512) <> header("b", 0, "0")
-      assert {:error, {:tar, :bad_end_of_archive}} = walk(tar)
+    test "on anything but zero blocks after the end-of-archive block" do
+      ending = member("a", "0", "x") <> String.duplicate(<<0>>, 512)
+      assert {:ok, [_]} = walk(ending)
+      assert {:ok, [_]} = walk(ending <> String.duplicate(<<0>>, 10_240))
+
+      for tail <- [
+            header("b", 0, "0"),
+            String.duplicate(<<0>>, 512) <> header("b", 0, "0"),
+            String.duplicate(<<0>>, 1_024) <> "garbage",
+            String.duplicate(<<0>>, 100)
+          ] do
+        assert {:error, {:tar, :bad_end_of_archive}} = walk(ending <> tail)
+      end
     end
 
     test "on an extension header with no member after it" do
       assert {:error, {:tar, :truncated}} =
                walk(member("././@LongLink", "L", "name") <> trailer())
+
+      # One carrying only keys the walk ignores is still pending.
+      assert {:error, {:tar, :truncated}} =
+               walk(member("p", "x", pax([{"mtime", "1700000000"}])) <> trailer())
+    end
+
+    test "on a ustar prefix ahead of an absolute name" do
+      <<_name::binary-100, middle::binary-245, _prefix::binary-155, tail::binary>> =
+        header("x", 0, "0")
+
+      block =
+        rechecksum(
+          String.pad_trailing("/etc/passwd", 100, <<0>>) <>
+            middle <> String.pad_trailing("data", 155, <<0>>) <> tail
+        )
+
+      assert {:error, {:tar, :bad_name}} = walk(block <> trailer())
     end
 
     test "on a device or fifo that claims content" do
       assert {:error, {:tar, :device_with_data}} = walk(member("f", "6", "x") <> trailer())
     end
+  end
+
+  defp rechecksum(block) do
+    <<before::binary-148, _sum::binary-8, rest::binary>> = block
+    sum = Enum.sum(:binary.bin_to_list(before <> "        " <> rest))
+
+    field =
+      String.pad_trailing(to_string(:io_lib.format("~6.8.0B", [sum])) <> <<0, 32>>, 8, <<0>>)
+
+    before <> field <> rest
   end
 
   defp member_body(content), do: content <> String.duplicate(<<0>>, 512 - byte_size(content))

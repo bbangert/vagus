@@ -659,11 +659,15 @@ defmodule Vagus.API.BackupRouterTest do
       assert body(conn)["message"] =~ "not in backup"
     end
 
-    for {label, members} <- [
+    for {label, members, message} <- [
           {"a malformed addon.json",
-           [{~c"./addon.json", ~s({"user":"bad"})}, {~c"./data/f.txt", "from the backup"}]},
-          {"an inner tar without addon.json", [{~c"./data/f.txt", "from the backup"}]},
-          {"an unsafe data member", [{~c"./addon.json", "{}"}, {~c"./data/../../x", "out"}]}
+           [{~c"./addon.json", ~s({"user":"bad"})}, {~c"./data/f.txt", "from the backup"}],
+           "Addon core_restore_malformed's backup is malformed"},
+          {"an inner tar without addon.json", [{~c"./data/f.txt", "from the backup"}],
+           "Addon core_restore_malformed's backup is malformed"},
+          {"an unsafe data member", [{~c"./addon.json", "{}"}, {~c"./data/../../x", "out"}],
+           "Addon core_restore_malformed's backup has a path outside its data directory: " <>
+             "data/../../x"}
         ] do
       test "#{label} -> 400 naming the app, its data untouched", %{data_root: dr} do
         install("core_restore_malformed", dr)
@@ -691,7 +695,9 @@ defmodule Vagus.API.BackupRouterTest do
           })
 
         assert conn.status == 400
-        assert body(conn)["message"] == "Addon core_restore_malformed's backup is malformed"
+
+        assert body(conn)["message"] == unquote(message)
+
         data_dir = Path.join([dr, "addons", "data", "core_restore_malformed"])
         assert File.read!(Path.join(data_dir, "f.txt")) == "hello"
       end

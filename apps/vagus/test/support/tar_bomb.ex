@@ -27,7 +27,7 @@ defmodule Vagus.TestSupport.TarBomb do
 
   # `size` is an integer, written in octal, or a raw 12-byte field (to
   # forge base-256 numbers).
-  def header(name, size, typeflag) do
+  def header(name, size, typeflag, mode \\ 0o644) do
     size_field =
       if is_binary(size),
         do: size,
@@ -35,7 +35,7 @@ defmodule Vagus.TestSupport.TarBomb do
 
     prefix =
       String.pad_trailing(name, 100, <<0>>) <>
-        String.pad_trailing("0000644", 8, <<0>>) <>
+        String.pad_trailing(to_string(:io_lib.format("~7.8.0B", [mode])), 8, <<0>>) <>
         String.pad_trailing("0000000", 8, <<0>>) <>
         String.pad_trailing("0000000", 8, <<0>>) <>
         size_field <>
