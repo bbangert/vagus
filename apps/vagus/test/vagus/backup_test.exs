@@ -4,6 +4,8 @@ defmodule Vagus.BackupTest do
 
   import ExUnit.CaptureLog
 
+  import Vagus.TestSupport.BackupData, only: [expand: 1]
+
   alias Vagus.Backup
 
   setup do
@@ -74,7 +76,7 @@ defmodule Vagus.BackupTest do
 
   test "extract_addon round-trips addon.json + the /data tree", %{data: data} do
     tar = create!(spec(data))
-    {:ok, %{addon: addon, data: files}} = Backup.extract_addon(tar, "core_mosquitto")
+    {:ok, %{addon: addon, data: files}} = expand(Backup.extract_addon(tar, "core_mosquitto"))
 
     assert addon["version"] == "7.1.0"
     assert addon["state"] == "started"
@@ -90,7 +92,7 @@ defmodule Vagus.BackupTest do
     File.ln_s!(Path.dirname(data), Path.join(data, "linked"))
 
     tar = create!(spec(data))
-    {:ok, %{data: files, dirs: dirs}} = Backup.extract_addon(tar, "core_mosquitto")
+    {:ok, %{data: files, dirs: dirs}} = expand(Backup.extract_addon(tar, "core_mosquitto"))
 
     dirs = Map.new(dirs, fn {rel, mode} -> {rel, Bitwise.band(mode, 0o777)} end)
     assert Map.keys(dirs) |> Enum.sort() == ["sub", "sub/empty"]
@@ -107,7 +109,7 @@ defmodule Vagus.BackupTest do
     File.write!(Path.join(data, ".hidden"), "dot")
 
     tar = create!(spec(data))
-    {:ok, %{data: files}} = Backup.extract_addon(tar, "core_mosquitto")
+    {:ok, %{data: files}} = expand(Backup.extract_addon(tar, "core_mosquitto"))
 
     assert files |> Map.new() |> Map.keys() |> Enum.sort() ==
              [".hidden", "options.json", "sub/nested.txt"]
@@ -328,16 +330,19 @@ defmodule Vagus.BackupTest do
     assert %{"addons" => [%{"slug" => "app_a"}, %{"slug" => "app_b"}]} = Jason.decode!(json)
   end
 
-  # The legitimate floor of the restore path: erl_tar holds every member name
-  # as a charlist, so entry count (not bytes) is what the heap cap limits.
-  # 50k 55-char names measured at ~half the cap; ~80k+ is where it is killed.
-  test "an app with many small files restores through the heap-bounded path" do
-    files = for i <- 1..50_000, do: {String.to_charlist("./data/#{pad(i)}"), "x"}
+  # Reading members through `:erl_tar` held every name as a charlist, so the
+  # 256 MB heap cap refused from ~80k 55-char names on, a count any backup
+  # this size could reach. The walk keeps none of them: 120k reads in well
+  # under a megabyte of heap, so the cap here is the real one, not raised.
+  # ~3 s, most of it building the tar.
+  test "an app with more small files than :erl_tar could read under the cap restores" do
+    files = for i <- 1..120_000, do: {String.to_charlist("./data/#{pad(i)}"), "x"}
     inner = build_tar([{~c"./addon.json", ~s({"version":"1"})} | files], compressed: true)
-    outer = build_tar([{~c"./x.tar.gz", inner}], compressed: false)
+    path = write_raw([{~c"./x.tar.gz", inner}])
+    on_exit(fn -> File.rm(path) end)
 
-    assert {:ok, %{data: data}} = Backup.extract_addon(outer, "x")
-    assert length(data) == 50_000
+    assert {:ok, %{tar: tar}} = Backup.extract_addon_file(path, "x")
+    assert {:ok, 120_000} = Backup.fold_data(tar, 0, fn {:file, _, "x"}, n -> {:cont, n + 1} end)
   end
 
   defp pad(i), do: String.pad_leading(Integer.to_string(i), 48, "d")
@@ -379,10 +384,26 @@ defmodule Vagus.BackupTest do
 
     outer = build_tar([{~c"./evil.tar.gz", inner}], compressed: false)
 
-    case Backup.extract_addon(outer, "evil") do
-      {:error, {:unsafe_path, _}} -> :ok
-      {:ok, %{data: data}} -> refute Enum.any?(data, fn {p, _} -> String.contains?(p, "..") end)
-    end
+    assert {:error, {:unsafe_path, "data/../escape.txt"}} = Backup.extract_addon(outer, "evil")
+  end
+
+  # Upstream writes app tars with Python's `tarfile` (pax by default): the
+  # restore reads its long and unicode names, and, as ever, restores files
+  # and directories only, not links.
+  test "an app tar from Python's tarfile extracts" do
+    tar = File.read!(Path.expand("../fixtures/tar/python_pax.tar", __DIR__))
+    outer = build_tar([{~c"./py.tar.gz", :zlib.gzip(tar)}], compressed: false)
+
+    assert {:ok, %{addon: %{"version" => "1.0"}, data: files, dirs: dirs}} =
+             expand(Backup.extract_addon(outer, "py"))
+
+    files = Map.new(files)
+    assert files["ünïcödé-日本語.txt"] == "ü"
+    assert files["l" <> String.duplicate("l", 119) <> ".txt"] == "long one"
+    assert files["empty"] == ""
+    assert byte_size(files["odd.bin"]) == 769
+    refute Map.has_key?(files, "link") or Map.has_key?(files, "hard")
+    assert {String.duplicate("p", 90), 0o750} in dirs
   end
 
   # Build a tar in memory (mirrors Vagus.Backup's own erl_tar temp-file sink).
@@ -438,7 +459,7 @@ defmodule Vagus.BackupTest do
     }
 
     tar = create!(s)
-    {:ok, %{data: files}} = Backup.extract_addon(tar, "x")
+    {:ok, %{data: files}} = expand(Backup.extract_addon(tar, "x"))
     assert files == []
   end
 
@@ -466,7 +487,9 @@ defmodule Vagus.BackupTest do
     end
 
     test "extract_addon_file/2 matches extract_addon/2, and 404s an absent add-on", %{path: path} do
-      {:ok, %{addon: addon, data: files}} = Backup.extract_addon_file(path, "core_mosquitto")
+      {:ok, %{addon: addon, data: files}} =
+        expand(Backup.extract_addon_file(path, "core_mosquitto"))
+
       assert addon["version"] == "7.1.0"
       assert Map.new(files)["options.json"] == ~s({"require_certificate":false})
 
@@ -495,7 +518,7 @@ defmodule Vagus.BackupTest do
 
       path = write_raw([{~c"./grow.tar.gz", inner}])
 
-      assert {:ok, %{data: files}} = Backup.extract_addon_file(path, "grow")
+      assert {:ok, %{data: files}} = expand(Backup.extract_addon_file(path, "grow"))
       assert Map.new(files)["random.bin"] == payload
       File.rm(path)
     end
@@ -585,27 +608,6 @@ defmodule Vagus.BackupTest do
     path = Path.join(System.tmp_dir!(), "vagus-bomb-#{System.unique_integer([:positive])}.tar")
     File.write!(path, Vagus.TestSupport.TarBomb.longname(size))
     path
-  end
-
-  describe "directories/2" do
-    test "a directory-heavy tar past the heap bound is an error, not an OOM" do
-      root = Path.join(System.tmp_dir!(), "vagus-dirs-#{System.unique_integer([:positive])}")
-      for i <- 1..2_000, do: File.mkdir_p!(Path.join([root, "data", "d#{i}"]))
-      on_exit(fn -> File.rm_rf(root) end)
-
-      path = Path.join(root, "inner.tar")
-      {:ok, t} = :erl_tar.open(String.to_charlist(path), [:write])
-      :ok = :erl_tar.add(t, String.to_charlist(Path.join(root, "data")), ~c"./data", [])
-      :ok = :erl_tar.close(t)
-      tar = File.read!(path)
-
-      assert {:ok, dirs} = Backup.directories(tar)
-      assert length(dirs) == 2_000
-
-      capture_log(fn ->
-        assert {:error, {:tar_read_failed, _}} = Backup.directories(tar, 10_000)
-      end)
-    end
   end
 
   describe "Targz.bounded/3 deadline" do

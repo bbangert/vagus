@@ -391,10 +391,9 @@ defmodule Vagus.Backups do
   defp preflight_addon(path, slug) do
     with :ok <- validate_slug(slug),
          :ok <- installed(slug),
-         {:ok, %{addon: addon, data: data, dirs: dirs}} <-
-           Vagus.Backup.extract_addon_file(path, slug),
+         {:ok, %{addon: addon, tar: tar}} <- Vagus.Backup.extract_addon_file(path, slug),
          {:ok, options, start?} <- addon_fields(addon) do
-      {:ok, {slug, options, start?, {dirs, data}}}
+      {:ok, {slug, options, start?, tar}}
     else
       {:error, {:invalid_slug, _}} ->
         {:error, "Addon #{slug} not in backup"}
@@ -409,7 +408,7 @@ defmodule Vagus.Backups do
         {:error, "Addon #{slug}'s backup data exceeds the restore size cap"}
 
       {:error, {:tar_read_failed, :killed}} ->
-        {:error, "Addon #{slug}'s backup has too many files to restore within the memory limit"}
+        {:error, "Addon #{slug}'s backup could not be read within the memory limit"}
 
       {:error, {:tar_read_failed, :timeout}} ->
         {:error, "Addon #{slug}'s backup took too long to read"}
@@ -450,8 +449,8 @@ defmodule Vagus.Backups do
   ## Internals — restore_partial: apply
 
   defp restore_apps(prepared, data_root, opts) do
-    Enum.reduce_while(prepared, :ok, fn {slug, options, start?, files}, :ok ->
-      case restore_app(slug, {options, start?}, files, data_root, opts) do
+    Enum.reduce_while(prepared, :ok, fn {slug, options, start?, tar}, :ok ->
+      case restore_app(slug, {options, start?}, tar, data_root, opts) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, {:restore, slug, reason}}}
       end
@@ -466,13 +465,13 @@ defmodule Vagus.Backups do
   # stands in for `Vagus.App` in tests.
   # path is internal/config-derived, not request input
   # sobelow_skip ["Traversal.FileModule"]
-  defp restore_app(slug, {options, start?}, files, data_root, opts) do
+  defp restore_app(slug, {options, start?}, tar, data_root, opts) do
     data_dir = Path.join([data_root, "addons", "data", slug])
     app = Keyword.get(opts, :app, App)
 
     with {:ok, staging_dir} <- restore_dir(data_dir, 3) do
       try do
-        case materialize(staging_dir, files) do
+        case materialize(staging_dir, tar) do
           :ok -> app.restore(slug, staging_dir, options, start?, opts)
           {:error, reason} -> {:error, {:staging, reason}}
         end
@@ -498,43 +497,54 @@ defmodule Vagus.Backups do
     end
   end
 
-  # `Vagus.Backup.extract_addon/2` already zip-slip-guards these relative
-  # paths, so materializing them under `dir` is safe. Non-bang `File` calls,
-  # so a disk-full or permission failure is an error rather than a 500.
-  # Directories first, so an empty one comes back too, with its permission
+  # `Vagus.Backup.fold_data/3` zip-slip-guards these relative paths, so
+  # materializing them under `dir` is safe. It hands over one member at a
+  # time, each written before the next is read, so this holds the tar and no
+  # more however many files it has. Non-bang `File` calls, so a disk-full or
+  # permission failure is an error rather than a 500. Directories first, in
+  # a pass of their own, so an empty one comes back too, with its permission
   # bits. Owners are not kept: all of it is root's. An app that drops to a
   # user of its own re-owns its tree at start (the Postgres entrypoint
   # chowns its PGDATA as root before dropping to uid 999).
   # path is internal/config-derived, not request input
   # sobelow_skip ["Traversal.FileModule"]
-  defp materialize(dir, {dirs, files}) do
-    with :ok <- make_dirs(dir, dirs) do
-      Enum.reduce_while(files, :ok, fn {rel, content}, :ok ->
-        path = Path.join(dir, rel)
-
-        with :ok <- File.mkdir_p(Path.dirname(path)),
-             :ok <- File.write(path, content) do
-          {:cont, :ok}
-        else
-          {:error, _reason} = error -> {:halt, error}
-        end
-      end)
+  defp materialize(dir, tar) do
+    with {:ok, :ok} <- Vagus.Backup.fold_data(tar, :ok, &make_dir(dir, &1, &2)),
+         {:ok, :ok} <- Vagus.Backup.fold_data(tar, :ok, &write_file(dir, &1, &2)) do
+      :ok
+    else
+      {:ok, {:error, _reason} = error} -> error
+      {:error, _reason} = error -> error
     end
   end
 
   # sobelow_skip ["Traversal.FileModule"]
-  defp make_dirs(dir, dirs) do
-    Enum.reduce_while(dirs, :ok, fn {rel, mode}, :ok ->
-      path = Path.join(dir, rel)
+  defp make_dir(dir, {:dir, rel, mode}, :ok) do
+    path = Path.join(dir, rel)
 
-      with :ok <- File.mkdir_p(path),
-           :ok <- File.chmod(path, Bitwise.band(mode, 0o777)) do
-        {:cont, :ok}
-      else
-        {:error, _reason} = error -> {:halt, error}
-      end
-    end)
+    with :ok <- File.mkdir_p(path),
+         :ok <- File.chmod(path, Bitwise.band(mode, 0o777)) do
+      {:cont, :ok}
+    else
+      {:error, _reason} = error -> {:halt, error}
+    end
   end
+
+  defp make_dir(_dir, {:file, _rel, _content}, :ok), do: {:cont, :ok}
+
+  # sobelow_skip ["Traversal.FileModule"]
+  defp write_file(dir, {:file, rel, content}, :ok) do
+    path = Path.join(dir, rel)
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(path, content) do
+      {:cont, :ok}
+    else
+      {:error, _reason} = error -> {:halt, error}
+    end
+  end
+
+  defp write_file(_dir, {:dir, _rel, _mode}, :ok), do: {:cont, :ok}
 
   defp iso8601_now, do: DateTime.utc_now() |> DateTime.to_iso8601()
 

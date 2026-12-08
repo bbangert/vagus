@@ -117,7 +117,10 @@ defmodule Vagus.BackupsTest do
       assert File.ls!(Backups.staging_root(backup_dir)) == []
 
       {:ok, tar} = File.read(path)
-      {:ok, %{addon: addon, data: files}} = Vagus.Backup.extract_addon(tar, slug)
+
+      {:ok, %{addon: addon, data: files}} =
+        Vagus.TestSupport.BackupData.expand(Vagus.Backup.extract_addon(tar, slug))
+
       assert addon["state"] == "started"
       assert Map.new(files)["state.txt"] == "hello"
     end
@@ -815,7 +818,7 @@ defmodule Vagus.BackupsTest do
       end
     end
 
-    test "an inner tar past the restore heap bound says so, not malformed", %{
+    test "a forged long-name header is refused as malformed, before it is read", %{
       data_root: dr,
       server: server
     } do
@@ -826,15 +829,12 @@ defmodule Vagus.BackupsTest do
       backup_slug = backup_with_gz(slug, bomb, server)
       :ok = @backend.reset_calls()
 
-      capture_log(fn ->
-        assert {:error,
-                "Addon core_heavy's backup has too many files to restore within the memory limit"} =
-                 Backups.restore_partial(backup_slug, [slug],
-                   server: server,
-                   data_root: dr,
-                   backend: @backend
-                 )
-      end)
+      assert {:error, "Addon core_heavy's backup is malformed"} =
+               Backups.restore_partial(backup_slug, [slug],
+                 server: server,
+                 data_root: dr,
+                 backend: @backend
+               )
 
       assert @backend.calls() == []
       assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "since"
@@ -892,6 +892,25 @@ defmodule Vagus.BackupsTest do
   # plus a REQUIRED `repository` (`apps/validate.py`). These tests pin the
   # exact fields those checks read.
   describe "upstream restore contract (audit C2/C3/C5)" do
+    # Upstream writes app tars with Python's `tarfile`, pax by default.
+    test "an app tar written by Python's tarfile restores", %{data_root: dr, server: server} do
+      slug = "core_python"
+      install(slug, dr, :stopped)
+      tar = File.read!(Path.expand("../fixtures/tar/python_pax.tar", __DIR__))
+      backup_slug = backup_with_gz(slug, :zlib.gzip(tar), server)
+
+      assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
+      dd = data_dir(dr, slug)
+      assert File.read!(Path.join(dd, "ünïcödé-日本語.txt")) == "ü"
+      assert File.read!(Path.join(dd, String.duplicate("l", 120) <> ".txt")) == "long one"
+      assert File.read!(Path.join(dd, "empty")) == ""
+
+      assert Bitwise.band(File.stat!(Path.join(dd, String.duplicate("p", 90))).mode, 0o777) ==
+               0o750
+
+      refute File.exists?(Path.join(dd, "link"))
+    end
+
     test "backup.json: version-shaped supervisor_version, extra round-trip, MB sizes", %{
       data_root: dr,
       server: server
