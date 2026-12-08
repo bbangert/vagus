@@ -17,6 +17,8 @@ defmodule Vagus.Targz do
   """
   @spec extract_capped(binary(), pos_integer()) ::
           {:ok, [{String.t(), binary()}]} | {:error, term()}
+  # `tar` is already capped by `gunzip_capped/2`; :memory never touches disk
+  # sobelow_skip ["DOS.Tar"]
   def extract_capped(gz, max_bytes) when is_binary(gz) and is_integer(max_bytes) do
     with {:ok, tar} <- gunzip_capped(gz, max_bytes) do
       case :erl_tar.extract({:binary, tar}, [:memory]) do

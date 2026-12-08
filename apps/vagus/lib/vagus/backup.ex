@@ -315,8 +315,9 @@ defmodule Vagus.Backup do
 
   # Only `addon.json` is inflated into memory: erl_tar streams a gzip file and
   # skips the members it is not asked for.
-  # path is internal/config-derived, not request input
-  # sobelow_skip ["Traversal.FileModule"]
+  # path is internal/config-derived, not request input; :memory with a
+  # one-member filter never writes the archive's contents to disk
+  # sobelow_skip ["Traversal.FileModule", "DOS.Tar"]
   defp inner_meta(%{inner: path, slug: slug}) do
     with {:ok, %File.Stat{size: size}} <- File.stat(path),
          {:ok, [{_name, json}]} <-
@@ -589,7 +590,10 @@ defmodule Vagus.Backup do
   defp guard_outer_size(_tar), do: :ok
 
   # The outer tar is plain (uncompressed); inner add-on tars are gunzipped via
-  # the capped `Vagus.Targz` path instead.
+  # the capped `Vagus.Targz` path instead. :memory never writes members to
+  # disk, and every caller bounds `bin` first (`guard_outer_size/1` or the
+  # capped gunzip).
+  # sobelow_skip ["DOS.Tar"]
   defp untar_plain(bin) do
     case :erl_tar.extract({:binary, bin}, [:memory]) do
       {:ok, entries} -> {:ok, Enum.map(entries, fn {n, c} -> {to_string(n), c} end)}
@@ -658,8 +662,9 @@ defmodule Vagus.Backup do
   # Extracts exactly one member to memory; the rest of the tar is never read
   # into the BEAM. Heap-bounded for the same reason as `table/1` — the
   # extract pass resolves the same long-name headers.
-  # path is internal/config-derived, not request input
-  # sobelow_skip ["Traversal.FileModule"]
+  # path is internal/config-derived, not request input; :memory, filtered to
+  # one member, never writes the archive's contents to disk
+  # sobelow_skip ["Traversal.FileModule", "DOS.Tar"]
   defp extract_one(path, stored_name) do
     bounded(fn ->
       case :erl_tar.extract(String.to_charlist(path), [
