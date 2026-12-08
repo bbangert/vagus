@@ -31,7 +31,7 @@ jobs:
     name: Compile + format
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # nerves_uevent compiles a C port that #includes <libmnl/libmnl.h>, and
       # it's pulled into the host build too — the runner needs the netlink dev
@@ -41,14 +41,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
 
       - name: Cache deps and _build
         id: mix-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps
@@ -92,7 +92,7 @@ jobs:
     name: Tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # nerves_uevent compiles a C port that #includes <libmnl/libmnl.h>, and
       # it's pulled into the host build too — the runner needs the netlink dev
@@ -102,14 +102,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
 
       - name: Cache deps and _build
         id: mix-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps
@@ -142,7 +142,7 @@ jobs:
     name: Credo
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # nerves_uevent compiles a C port that #includes <libmnl/libmnl.h>, and
       # it's pulled into the host build too — the runner needs the netlink dev
@@ -152,14 +152,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
 
       - name: Cache deps and _build
         id: mix-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps
@@ -191,7 +191,7 @@ jobs:
     name: Dialyzer
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # nerves_uevent compiles a C port that #includes <libmnl/libmnl.h>, and
       # it's pulled into the host build too — the runner needs the netlink dev
@@ -201,7 +201,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
@@ -215,7 +215,7 @@ jobs:
       # fires and rebuilds the PLT against the current app set.
       - name: Cache deps and _build
         id: mix-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps
@@ -256,7 +256,7 @@ jobs:
     name: Sobelow
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # nerves_uevent compiles a C port that #includes <libmnl/libmnl.h>, and
       # it's pulled into the host build too — the runner needs the netlink dev
@@ -266,14 +266,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
 
       - name: Cache deps and _build
         id: mix-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps
@@ -303,7 +303,7 @@ jobs:
     name: Hex audit
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # nerves_uevent compiles a C port that #includes <libmnl/libmnl.h>, and
       # it's pulled into the host build too — the runner needs the netlink dev
@@ -313,14 +313,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
 
       - name: Cache deps and _build
         id: mix-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps
@@ -353,7 +353,7 @@ jobs:
       # as unused. actions/checkout only writes inside the workspace, so check
       # it out there and move it next to the repo. Same ref as release.yml's
       # SYSTEM_RELEASE_TAG; nothing is fetched or built from it here.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: bbangert/nerves_system_vagus
           ref: v0.13.0
@@ -368,7 +368,7 @@ jobs:
     name: Argus
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # nerves_uevent compiles a C port that #includes <libmnl/libmnl.h>, and
       # it's pulled into the host build too — the runner needs the netlink dev
@@ -378,14 +378,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
 
       - name: Cache deps and _build
         id: mix-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps
@@ -449,7 +449,7 @@ jobs:
     env:
       VAGUS_MEMORY_TEST_DSN: postgres://agent@127.0.0.1:5432/memory
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # nerves_uevent compiles a C port that #includes <libmnl/libmnl.h>, and
       # it's pulled into the host build too — the runner needs the netlink dev
@@ -459,14 +459,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
 
       - name: Cache deps and _build
         id: mix-cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             deps

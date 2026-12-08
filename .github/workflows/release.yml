@@ -107,11 +107,11 @@ jobs:
     steps:
       # The umbrella's system deps are path deps at ../../../nerves_system_vagus
       # (relative to apps/vagus_platform), i.e. a SIBLING of the vagus checkout.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: vagus
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: bbangert/nerves_system_vagus
           ref: ${{ env.SYSTEM_RELEASE_TAG }}
@@ -139,7 +139,7 @@ jobs:
             https://github.com/fwup-home/fwup/releases/download/v1.15.0/fwup_1.15.0_amd64.deb
           sudo dpkg -i /tmp/fwup.deb
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
