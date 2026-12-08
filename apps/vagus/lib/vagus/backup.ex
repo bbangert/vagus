@@ -53,23 +53,15 @@ defmodule Vagus.Backup do
   @max_inner_compressed @max_inner_uncompressed + 1_048_576
 
   # An app's snapshot is refused at the size its restore can inflate
-  # (`@max_inner_uncompressed`), counted in tar bytes, so no backup is made
-  # that cannot be restored. Each entry is charged its header, a worst-case
+  # (`@max_inner_uncompressed`), counted in tar bytes. That bounds bytes only:
+  # restore also holds every member name as a charlist (~1.3 KB live per
+  # 55-char entry), under `Vagus.Targz.bounded/3`'s heap cap, so a snapshot of
+  # roughly 100k+ small files can be made yet not restored. Streaming the
+  # restore would lift this. Each entry is charged its header, a worst-case
   # PAX header for its name, and its 512-byte padding; the trailer is at
   # most a padding block and two zero blocks.
   @tar_block 512
   @tar_trailer 3 * @tar_block
-
-  # Heap ceiling for the tar-reading child processes (`bounded/1`), in WORDS
-  # — 32M words ≈ 256MB on a 64-bit VM, matching `@max_inner_uncompressed`
-  # (the largest member any read path legitimately materialises).
-  @tar_read_heap_words 32 * 1024 * 1024
-  # Wall-clock cap on one bounded/1 tar read (a full scan of a max-size
-  # 512 MiB outer tar on slow SD storage, with headroom), so a read wedged in
-  # file I/O can never stall `Vagus.Backups.init/1` — and so the app's boot —
-  # indefinitely. Past it the reader is killed and the backup reads as
-  # unreadable.
-  @tar_read_timeout_ms 120_000
 
   @doc """
   Writes an unprotected partial backup tar for `spec`
@@ -199,8 +191,9 @@ defmodule Vagus.Backup do
   # one makes, so the pass runs `bounded/3`. `heap_words` is for tests.
   @spec directories(binary(), pos_integer()) ::
           {:ok, [{String.t(), integer()}]} | {:error, term()}
-  def directories(tar, heap_words \\ @tar_read_heap_words),
-    do: bounded(fn -> collect_dirs(tar) end, @tar_read_timeout_ms, heap_words)
+  def directories(tar, heap_words \\ Vagus.Targz.read_heap_words()),
+    do:
+      Vagus.Targz.bounded(fn -> collect_dirs(tar) end, Vagus.Targz.read_timeout_ms(), heap_words)
 
   defp collect_dirs(tar) do
     case :erl_tar.table({:binary, tar}, [:verbose]) do
@@ -315,16 +308,9 @@ defmodule Vagus.Backup do
 
   # Only `addon.json` is inflated into memory: erl_tar streams a gzip file and
   # skips the members it is not asked for.
-  # path is internal/config-derived, not request input
-  # sobelow_skip ["Traversal.FileModule"]
   defp inner_meta(%{inner: path, slug: slug}) do
     with {:ok, %File.Stat{size: size}} <- File.stat(path),
-         {:ok, [{_name, json}]} <-
-           :erl_tar.extract(String.to_charlist(path), [
-             :compressed,
-             :memory,
-             {:files, [~c"./addon.json"]}
-           ]),
+         {:ok, [{_name, json}]} <- extract_addon_json(path),
          {:ok, %{"version" => version, "system" => %{"name" => name}}} <- Jason.decode(json) do
       # An MB float, not bytes — upstream's `Backup.size` unit (audit C5).
       # Raw division, no rounding: upstream's is `st_size / 1024 / 1024`.
@@ -333,11 +319,26 @@ defmodule Vagus.Backup do
       # Anything else can carry the decoded `addon.json`, the app's
       # passwords among its options, into an API error and the log.
       {:error, reason} when is_atom(reason) -> {:error, {:inner_tar, slug, reason}}
+      {:error, {:tar_read_failed, :killed}} -> {:error, {:inner_tar, slug, :memory_limit}}
+      {:error, {:tar_read_failed, :timeout}} -> {:error, {:inner_tar, slug, :timeout}}
       _malformed -> {:error, {:inner_tar, slug, :malformed}}
     end
   end
 
   defp inner_meta(%{slug: slug}), do: {:error, {:no_inner, slug}}
+
+  # path is internal/config-derived, not request input; :memory with a
+  # one-member filter never writes the archive's contents to disk
+  # sobelow_skip ["Traversal.FileModule", "DOS.Tar"]
+  defp extract_addon_json(path) do
+    Vagus.Targz.bounded(fn ->
+      :erl_tar.extract(String.to_charlist(path), [
+        :compressed,
+        :memory,
+        {:files, [~c"./addon.json"]}
+      ])
+    end)
+  end
 
   @doc """
   Writes `addon`'s inner tar (`addon.json`, then its data dir as `data/`) to
@@ -589,13 +590,10 @@ defmodule Vagus.Backup do
   defp guard_outer_size(_tar), do: :ok
 
   # The outer tar is plain (uncompressed); inner add-on tars are gunzipped via
-  # the capped `Vagus.Targz` path instead.
-  defp untar_plain(bin) do
-    case :erl_tar.extract({:binary, bin}, [:memory]) do
-      {:ok, entries} -> {:ok, Enum.map(entries, fn {n, c} -> {to_string(n), c} end)}
-      {:error, reason} -> {:error, {:untar, reason}}
-    end
-  end
+  # the capped `Vagus.Targz` path instead. :memory never writes members to
+  # disk, every caller bounds `bin` first (`guard_outer_size/1` or the capped
+  # gunzip), and the heap ceiling covers long-name header amplification.
+  defp untar_plain(bin), do: Vagus.Targz.untar(bin)
 
   ## file-API helpers (read_file/extract_addon_file)
 
@@ -604,7 +602,7 @@ defmodule Vagus.Backup do
   # `type` is KEPT (not discarded) because `find_table_entry/2` below refuses
   # anything but a regular file.
   #
-  # Runs heap-bounded (see `bounded/1`): `:erl_tar.table/2` is NOT a
+  # Runs heap-bounded (see `Vagus.Targz.bounded/3`): `:erl_tar.table/2` is NOT a
   # size-safe operation. OTP 29's `foldl_read1/5` resolves GNU longname
   # (`'L'`) and PAX headers inline on the *table* pass, reading the claimed
   # payload and converting it through `unicode:characters_to_list/1` — a
@@ -617,7 +615,7 @@ defmodule Vagus.Backup do
   # path is internal/config-derived, not request input
   # sobelow_skip ["Traversal.FileModule"]
   defp table(path) do
-    bounded(fn ->
+    Vagus.Targz.bounded(fn ->
       case :erl_tar.table(String.to_charlist(path), [:verbose]) do
         {:ok, entries} ->
           {:ok,
@@ -658,10 +656,11 @@ defmodule Vagus.Backup do
   # Extracts exactly one member to memory; the rest of the tar is never read
   # into the BEAM. Heap-bounded for the same reason as `table/1` — the
   # extract pass resolves the same long-name headers.
-  # path is internal/config-derived, not request input
-  # sobelow_skip ["Traversal.FileModule"]
+  # path is internal/config-derived, not request input; :memory, filtered to
+  # one member, never writes the archive's contents to disk
+  # sobelow_skip ["Traversal.FileModule", "DOS.Tar"]
   defp extract_one(path, stored_name) do
-    bounded(fn ->
+    Vagus.Targz.bounded(fn ->
       case :erl_tar.extract(String.to_charlist(path), [
              :memory,
              {:files, [String.to_charlist(stored_name)]}
@@ -671,59 +670,6 @@ defmodule Vagus.Backup do
         {:error, reason} -> {:error, {:untar, reason}}
       end
     end)
-  end
-
-  # Runs `fun` in a throwaway process the VM kills if it exceeds
-  # `@tar_read_heap_words`, so no amount of header forgery inside `:erl_tar`
-  # can exhaust the node, nor wedge it past `@tar_read_timeout_ms` — the
-  # caller gets `{:error, {:tar_read_failed, _}}` instead. The returned binary
-  # is not copied out of the child (refc binaries are shared), so this costs a
-  # process spawn, not a data copy. Public (`@doc false`) only so the timeout
-  # path can be tested with a short deadline.
-  @doc false
-  @spec bounded((-> result), timeout(), pos_integer()) ::
-          result | {:error, {:tar_read_failed, term()}}
-        when result: term()
-  def bounded(fun, timeout_ms \\ @tar_read_timeout_ms, heap_words \\ @tar_read_heap_words) do
-    parent = self()
-    ref = make_ref()
-
-    {pid, monitor} =
-      :erlang.spawn_opt(fn -> send(parent, {ref, fun.()}) end, [
-        :monitor,
-        {:max_heap_size, %{size: heap_words, kill: true, error_logger: true}}
-      ])
-
-    receive do
-      {^ref, result} ->
-        Process.demonitor(monitor, [:flush])
-        result
-
-      {:DOWN, ^monitor, :process, ^pid, reason} ->
-        {:error, {:tar_read_failed, reason}}
-    after
-      timeout_ms ->
-        # The child may have sent its result between the timeout firing and
-        # the kill landing: wait for it to be gone, then drop any such late
-        # result so it never reaches the caller's mailbox.
-        Process.exit(pid, :kill)
-
-        # A :kill cannot be trapped, so the :DOWN follows promptly; the
-        # `after` only keeps this wait bounded on principle.
-        receive do
-          {:DOWN, ^monitor, :process, ^pid, _reason} -> :ok
-        after
-          5_000 -> Process.demonitor(monitor, [:flush])
-        end
-
-        receive do
-          {^ref, _late} -> :ok
-        after
-          0 -> :ok
-        end
-
-        {:error, {:tar_read_failed, :timeout}}
-    end
   end
 
   # Members may be stored `./name` or `name`; match on the `./`-stripped form.

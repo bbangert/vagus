@@ -328,6 +328,35 @@ defmodule Vagus.BackupTest do
     assert %{"addons" => [%{"slug" => "app_a"}, %{"slug" => "app_b"}]} = Jason.decode!(json)
   end
 
+  # The legitimate floor of the restore path: erl_tar holds every member name
+  # as a charlist, so entry count (not bytes) is what the heap cap limits.
+  # 50k 55-char names measured at ~half the cap; ~80k+ is where it is killed.
+  test "an app with many small files restores through the heap-bounded path" do
+    files = for i <- 1..50_000, do: {String.to_charlist("./data/#{pad(i)}"), "x"}
+    inner = build_tar([{~c"./addon.json", ~s({"version":"1"})} | files], compressed: true)
+    outer = build_tar([{~c"./x.tar.gz", inner}], compressed: false)
+
+    assert {:ok, %{data: data}} = Backup.extract_addon(outer, "x")
+    assert length(data) == 50_000
+  end
+
+  defp pad(i), do: String.pad_leading(Integer.to_string(i), 48, "d")
+
+  test "an inner tar past the restore heap bound names the memory limit, not malformed", %{
+    data: data
+  } do
+    path = Path.join(Path.dirname(data), "bomb.tar.gz")
+    File.write!(path, :zlib.gzip(Vagus.TestSupport.TarBomb.longname(20_000_000)))
+    s = %{slug: "b", name: "n", supervisor_version: "2026.07.3"}
+
+    capture_log(fn ->
+      assert {:error, {:inner_tar, "x", :memory_limit}} =
+               Backup.create(Map.put(s, :addons, [%{slug: "x", inner: path}]),
+                 to: Path.join(Path.dirname(data), "outer.tar")
+               )
+    end)
+  end
+
   test "extract_addon on an absent add-on → :not_in_backup", %{data: data} do
     tar = create!(spec(data))
     assert {:error, :not_in_backup} = Backup.extract_addon(tar, "core_ghost")
@@ -534,6 +563,14 @@ defmodule Vagus.BackupTest do
       assert {:error, {:tar_read_failed, _reason}} = Backup.read_file(path)
       File.rm(path)
     end
+
+    test "the in-memory outer-tar read is bounded the same way" do
+      tar = Vagus.TestSupport.TarBomb.longname(20_000_000)
+
+      capture_log(fn ->
+        assert {:error, {:tar_read_failed, _reason}} = Backup.read(tar)
+      end)
+    end
   end
 
   defp write_raw(members) do
@@ -544,50 +581,9 @@ defmodule Vagus.BackupTest do
     path
   end
 
-  # Hand-forged tar: an `'L'` (GNU longname) header claiming `size` bytes of
-  # name payload. erl_tar resolves it inline on the table pass.
   defp write_longname_bomb(size) do
     path = Path.join(System.tmp_dir!(), "vagus-bomb-#{System.unique_integer([:positive])}.tar")
-
-    header =
-      fn name, sz, typeflag ->
-        prefix =
-          String.pad_trailing(name, 100, <<0>>) <>
-            String.pad_trailing("0000644", 8, <<0>>) <>
-            String.pad_trailing("0000000", 8, <<0>>) <>
-            String.pad_trailing("0000000", 8, <<0>>) <>
-            String.pad_trailing(to_string(:io_lib.format("~11.8.0B", [sz])), 12, <<0>>) <>
-            String.pad_trailing("00000000000", 12, <<0>>)
-
-        tail =
-          typeflag <>
-            String.duplicate(<<0>>, 100) <>
-            "ustar" <> <<0>> <> "00" <> String.duplicate(<<0>>, 247)
-
-        probe = binary_part(prefix <> String.duplicate(" ", 8) <> tail, 0, 512)
-        sum = probe |> :binary.bin_to_list() |> Enum.sum()
-
-        checksum =
-          String.pad_trailing(to_string(:io_lib.format("~6.8.0B", [sum])) <> <<0, 32>>, 8, <<0>>)
-
-        prefix <> checksum <> binary_part(probe, 156, 512 - 156)
-      end
-
-    pad = fn bin ->
-      case rem(byte_size(bin), 512) do
-        0 -> bin
-        r -> bin <> String.duplicate(<<0>>, 512 - r)
-      end
-    end
-
-    File.write!(
-      path,
-      header.("././@LongLink", size, "L") <>
-        pad.(String.duplicate("A", size)) <>
-        header.("shortname", 0, "0") <>
-        String.duplicate(<<0>>, 1024)
-    )
-
+    File.write!(path, Vagus.TestSupport.TarBomb.longname(size))
     path
   end
 
@@ -612,11 +608,11 @@ defmodule Vagus.BackupTest do
     end
   end
 
-  describe "bounded/2 deadline" do
+  describe "Targz.bounded/3 deadline" do
     test "a read past the deadline is killed and reported as a timeout" do
       test = self()
 
-      assert Backup.bounded(
+      assert Vagus.Targz.bounded(
                fn ->
                  send(test, {:reader, self()})
                  Process.sleep(:infinity)

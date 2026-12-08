@@ -505,6 +505,9 @@ defmodule Vagus.Addon.OptionsSchema do
 
   defp resolve_secret(value, _secrets, _path), do: value
 
+  # The pattern comes from the app's own schema; matching is bounded by
+  # @match_limit at the :re.run call
+  # sobelow_skip ["DOS.Regex"]
   defp compile_regex(regex, path) do
     case :re.compile(regex) do
       {:ok, compiled} -> compiled
