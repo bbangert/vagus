@@ -534,6 +534,14 @@ defmodule Vagus.BackupTest do
       assert {:error, {:tar_read_failed, _reason}} = Backup.read_file(path)
       File.rm(path)
     end
+
+    test "the in-memory outer-tar read is bounded the same way" do
+      tar = Vagus.TestSupport.TarBomb.longname(20_000_000)
+
+      capture_log(fn ->
+        assert {:error, {:tar_read_failed, _reason}} = Backup.read(tar)
+      end)
+    end
   end
 
   defp write_raw(members) do
@@ -544,50 +552,9 @@ defmodule Vagus.BackupTest do
     path
   end
 
-  # Hand-forged tar: an `'L'` (GNU longname) header claiming `size` bytes of
-  # name payload. erl_tar resolves it inline on the table pass.
   defp write_longname_bomb(size) do
     path = Path.join(System.tmp_dir!(), "vagus-bomb-#{System.unique_integer([:positive])}.tar")
-
-    header =
-      fn name, sz, typeflag ->
-        prefix =
-          String.pad_trailing(name, 100, <<0>>) <>
-            String.pad_trailing("0000644", 8, <<0>>) <>
-            String.pad_trailing("0000000", 8, <<0>>) <>
-            String.pad_trailing("0000000", 8, <<0>>) <>
-            String.pad_trailing(to_string(:io_lib.format("~11.8.0B", [sz])), 12, <<0>>) <>
-            String.pad_trailing("00000000000", 12, <<0>>)
-
-        tail =
-          typeflag <>
-            String.duplicate(<<0>>, 100) <>
-            "ustar" <> <<0>> <> "00" <> String.duplicate(<<0>>, 247)
-
-        probe = binary_part(prefix <> String.duplicate(" ", 8) <> tail, 0, 512)
-        sum = probe |> :binary.bin_to_list() |> Enum.sum()
-
-        checksum =
-          String.pad_trailing(to_string(:io_lib.format("~6.8.0B", [sum])) <> <<0, 32>>, 8, <<0>>)
-
-        prefix <> checksum <> binary_part(probe, 156, 512 - 156)
-      end
-
-    pad = fn bin ->
-      case rem(byte_size(bin), 512) do
-        0 -> bin
-        r -> bin <> String.duplicate(<<0>>, 512 - r)
-      end
-    end
-
-    File.write!(
-      path,
-      header.("././@LongLink", size, "L") <>
-        pad.(String.duplicate("A", size)) <>
-        header.("shortname", 0, "0") <>
-        String.duplicate(<<0>>, 1024)
-    )
-
+    File.write!(path, Vagus.TestSupport.TarBomb.longname(size))
     path
   end
 
@@ -612,11 +579,11 @@ defmodule Vagus.BackupTest do
     end
   end
 
-  describe "bounded/2 deadline" do
+  describe "Targz.bounded/3 deadline" do
     test "a read past the deadline is killed and reported as a timeout" do
       test = self()
 
-      assert Backup.bounded(
+      assert Vagus.Targz.bounded(
                fn ->
                  send(test, {:reader, self()})
                  Process.sleep(:infinity)

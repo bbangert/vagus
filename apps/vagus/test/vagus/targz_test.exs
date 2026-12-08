@@ -35,4 +35,15 @@ defmodule Vagus.TargzTest do
     assert {:ok, out} = Targz.gunzip_capped(gz, 2_000_000)
     assert byte_size(out) == 1_000_000
   end
+
+  # 20 MB of long-name payload is far under the cap yet needs ~1 GB as a
+  # charlist, so only the heap ceiling stops it.
+  test "an under-cap long-name archive is bounded to an error, not an OOM" do
+    tar = Vagus.TestSupport.TarBomb.longname(20_000_000)
+    gz = :zlib.gzip(tar)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      assert {:error, {:tar_read_failed, _}} = Targz.extract_capped(gz, 268_435_456)
+    end)
+  end
 end
