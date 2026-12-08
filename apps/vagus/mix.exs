@@ -105,7 +105,7 @@ defmodule Vagus.MixProject do
 
       # Allow Nerves.Runtime on host to support development, testing and CI.
       # See config/host.exs for usage.
-      {:nerves_runtime, "~> 0.13.12"},
+      {:nerves_runtime, "~> 0.13.14"},
 
       # Vagus.Diagnostics.ring_grep/2 reads the RingLogger buffer directly
       # (RingLogger.get/2), not just via vagus_platform's backend config.
