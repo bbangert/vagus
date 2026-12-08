@@ -184,12 +184,12 @@ defmodule Vagus.MixProject do
       # though this app is Plug/Bandit, not Phoenix.
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false, targets: :host},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false, targets: :host},
-      {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false, targets: :host},
+      {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false, targets: :host},
       # Whole-program OTP/supervision analysis over the compiled beams
       # (`mix argus`). Fetches its prebuilt FlowLog engines on first run; run
       # as its own CI job rather than a compiler so an unavailable engine
       # never breaks `mix compile`.
-      {:argus_beam, "~> 0.20", only: [:dev, :test], runtime: false, targets: :host}
+      {:argus_beam, "~> 0.26", only: [:dev, :test], runtime: false, targets: :host}
     ]
   end
 end
