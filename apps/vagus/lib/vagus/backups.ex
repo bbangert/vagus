@@ -419,19 +419,27 @@ defmodule Vagus.Backups do
         {:error, "Addon #{slug}'s backup took too long to read"}
 
       {:error, {:unsafe_path, path}} ->
-        {:error, "Addon #{slug}'s backup has a path outside its data directory: #{path}"}
+        {:error,
+         "Addon #{slug}'s backup has a path outside its data directory: #{printable(path)}"}
 
       {:error, {:tar, reason}} when reason in [:sparse, :global_header] ->
         {:error, "Addon #{slug}'s backup uses a tar feature restore does not support (#{reason})"}
 
       {:error, {:tar, {:unsupported_type, type}}} ->
         {:error,
-         "Addon #{slug}'s backup holds a tar member type restore does not support (#{type})"}
+         "Addon #{slug}'s backup holds a tar member type restore does not support " <>
+           "(#{printable(type)})"}
 
       # Anything else the extraction refuses is a crafted or broken tar.
       {:error, _reason} ->
         {:error, "Addon #{slug}'s backup is malformed"}
     end
+  end
+
+  # Tar names and typeflags are the archive's bytes, any of them; the
+  # message goes out as JSON and into the job record, which take UTF-8 only.
+  defp printable(bytes) do
+    if String.printable?(bytes), do: bytes, else: inspect(bytes, binaries: :as_strings)
   end
 
   # An uploaded backup's `addon.json` is any JSON the uploader wrote; read

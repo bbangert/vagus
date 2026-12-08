@@ -187,31 +187,53 @@ defmodule Vagus.Backup do
   # before a restore stages any of it. The first `addon.json` wins, as it
   # did when the members came back as a list. A tar's bytes do not bound
   # what writing it out takes, empty files and directories being a header
-  # each, so the pass counts that too: an inode and the blocks it fills per
-  # member.
+  # each, so the pass counts that too.
   defp check_inner(tar) do
     tar
-    |> Vagus.Tar.reduce({:ok, nil, %{bytes: 0, inodes: 0}}, fn entry, {:ok, json, needs} ->
+    |> Vagus.Tar.reduce({:ok, nil, %{bytes: 0, inodes: 0}, []}, fn entry,
+                                                                   {:ok, json, needs, prev} ->
       case data_entry(entry) do
-        {:error, _reason} = error -> {:halt, error}
-        item -> {:cont, {:ok, json || addon_json(entry), needs(item, needs)}}
+        {:error, _reason} = error ->
+          {:halt, error}
+
+        :skip ->
+          {:cont, {:ok, json || addon_json(entry), needs, prev}}
+
+        item ->
+          {needs, prev} = needs(item, needs, prev)
+          {:cont, {:ok, json || addon_json(entry), needs, prev}}
       end
     end)
     |> case do
-      {:ok, {:ok, nil, _needs}} -> {:error, {:missing_member, "addon.json"}}
-      {:ok, {:ok, json, needs}} -> {:ok, {json, needs}}
+      {:ok, {:ok, nil, _needs, _prev}} -> {:error, {:missing_member, "addon.json"}}
+      {:ok, {:ok, json, needs, _prev}} -> {:ok, {json, needs}}
       {:ok, error} -> error
       error -> error
     end
   end
 
-  # Rounded to 4 KiB, the block size of the ext4 and f2fs data partitions.
-  defp needs(:skip, needs), do: needs
+  # Per file an inode and its 4 KiB blocks (the ext4 and f2fs block size),
+  # at least one; per directory an inode and a block, the parents staging's
+  # `mkdir_p` makes that the archive never lists included. Only the previous
+  # member's directory is kept: a directory not under it counts as new.
+  # Every directory is first reached by a member whose path leaves the
+  # previous one's, so none is missed; one re-entered after the walk left
+  # it counts again, which only overestimates.
+  defp needs({type, rel, data}, %{bytes: bytes, inodes: inodes}, prev) do
+    segments = String.split(rel, "/")
 
-  defp needs(item, %{bytes: bytes, inodes: inodes}) do
-    size = if match?({:file, _, _}, item), do: byte_size(elem(item, 2)), else: 0
-    %{bytes: bytes + max(div(size + 4095, 4096), 1) * 4096, inodes: inodes + 1}
+    {dir, files, blocks} =
+      case type do
+        :dir -> {segments, 0, 0}
+        :file -> {Enum.drop(segments, -1), 1, max(div(byte_size(data) + 4095, 4096), 1)}
+      end
+
+    new_dirs = length(dir) - common_prefix(dir, prev)
+    {%{bytes: bytes + (blocks + new_dirs) * 4096, inodes: inodes + files + new_dirs}, dir}
   end
+
+  defp common_prefix([same | a], [same | b]), do: 1 + common_prefix(a, b)
+  defp common_prefix(_a, _b), do: 0
 
   defp addon_json(%{type: :regular, name: name, content: content}) do
     if strip_dot(name) == "addon.json", do: content
@@ -227,8 +249,9 @@ defmodule Vagus.Backup do
   order, one member at a time: `{:dir, relative_path, mode}` and
   `{:file, relative_path, content}`, `content` a sub-binary of `tar`. Other
   member types (links, devices) are not restored, as no restore of a
-  Vagus backup has restored them. `{:error, {:unsafe_path, path}}` for a
-  member that escapes the app's dir.
+  Vagus backup has restored them. Paths are normalised, without empty or
+  `.` segments. `{:error, {:unsafe_path, path}}` for a member that escapes
+  the app's dir.
   """
   @spec fold_data(binary(), acc, (data_item(), acc -> {:cont, acc} | {:halt, acc})) ::
           {:ok, acc} | {:error, term()}
@@ -249,29 +272,31 @@ defmodule Vagus.Backup do
   end
 
   # A hostile backup must not write outside the app's dir when a restore
-  # materializes these as root (zip-slip).
+  # materializes these as root (zip-slip). Paths come out normalised, empty
+  # and `.` segments dropped as the write-out's join would, so what is
+  # checked is where the member lands, not how its name is spelled.
   defp data_entry(%{type: type, name: name} = entry) when type in [:regular, :directory] do
-    rel = strip_dot(name)
-    rel = if type == :directory, do: String.trim_trailing(rel, "/"), else: rel
+    case strip_dot(name) do
+      "data/" <> rel ->
+        data_item(type, rel |> String.split("/") |> Enum.reject(&(&1 in ["", "."])), entry)
 
-    cond do
-      not String.starts_with?(rel, "data/") -> :skip
-      unsafe_path?(rel) -> {:error, {:unsafe_path, rel}}
-      # `data/.`: the staging dir itself, which becomes the app's data dir.
-      # Its mode is the restore's to set, not the archive's.
-      type == :directory and data_root?(rel) -> :skip
-      type == :directory -> {:dir, String.replace_prefix(rel, "data/", ""), entry.mode}
-      true -> {:file, String.replace_prefix(rel, "data/", ""), entry.content}
+      _outside_data ->
+        :skip
     end
   end
 
   defp data_entry(_entry), do: :skip
 
-  defp data_root?(rel),
-    do: rel |> String.replace_prefix("data/", "") |> Path.split() |> Enum.all?(&(&1 == "."))
-
-  defp unsafe_path?(path) do
-    String.starts_with?(path, "/") or ".." in Path.split(path)
+  defp data_item(type, segments, %{name: name} = entry) do
+    cond do
+      ".." in segments -> {:error, {:unsafe_path, String.trim_trailing(strip_dot(name), "/")}}
+      # The staging dir itself, which becomes the app's data dir. Its mode
+      # is the restore's to set, not the archive's.
+      segments == [] and type == :directory -> :skip
+      segments == [] -> {:error, {:not_a_directory, strip_dot(name)}}
+      type == :directory -> {:dir, Enum.join(segments, "/"), entry.mode}
+      true -> {:file, Enum.join(segments, "/"), entry.content}
+    end
   end
 
   ## backup.json

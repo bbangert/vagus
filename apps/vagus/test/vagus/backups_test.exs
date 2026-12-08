@@ -934,6 +934,109 @@ defmodule Vagus.BackupsTest do
     end
   end
 
+  # The pre-flight estimate against what staging really writes: it may only
+  # overestimate.
+  describe "restore_partial/3 space estimate" do
+    defmodule CountingApp do
+      @moduledoc false
+      def restore(_slug, staging_dir, _options, _start?, opts) do
+        entries = Path.wildcard(Path.join(staging_dir, "**"), match_dot: true)
+        send(opts[:test_pid], {:staged, entries})
+        :ok
+      end
+    end
+
+    # A file-only archive: staging makes every parent, none of them listed.
+    test "counts the parents a file-only archive never lists", %{data_root: dr, server: server} do
+      slug = "core_deep"
+      install(slug, dr, :stopped)
+      deep = fn i -> "d#{i}/" <> Enum.join(List.duplicate("d", 19), "/") end
+
+      tar =
+        Enum.reduce(1..64, TarBomb.member("./addon.json", "0", "{}"), fn i, acc ->
+          acc <> TarBomb.member("./data/#{deep.(i)}/f", "0", "")
+        end) <> TarBomb.trailer()
+
+      gz = :zlib.gzip(tar)
+      assert needs(slug, gz).inodes == 64 * 21
+      backup_slug = backup_with_gz(slug, gz, server)
+      free = %{bytes: 1 <<< 40, inodes: 1024 + 64 * 21 - 1}
+
+      assert {:error, "Not enough free space to restore: needs 2368 files, 2367 available"} =
+               Backups.restore_partial(backup_slug, [slug],
+                 server: server,
+                 data_root: dr,
+                 free_space: fn _path -> {:ok, free} end
+               )
+    end
+
+    test "never counts fewer files than staging writes, in any member order", %{
+      data_root: dr,
+      server: server
+    } do
+      slug = "core_tree"
+      install(slug, dr, :stopped)
+      :rand.seed(:exsss, {194, 2, 3})
+
+      for _round <- 1..40 do
+        members = random_tree()
+
+        tar =
+          Enum.join([TarBomb.member("./addon.json", "0", "{}") | members]) <> TarBomb.trailer()
+
+        gz = :zlib.gzip(tar)
+        %{inodes: inodes, bytes: bytes} = needs(slug, gz)
+        backup_slug = backup_with_gz(slug, gz, server)
+
+        assert :ok =
+                 Backups.restore_partial(backup_slug, [slug],
+                   server: server,
+                   data_root: dr,
+                   app: CountingApp,
+                   test_pid: self()
+                 )
+
+        assert_received {:staged, staged}
+        assert inodes >= length(staged), "#{inodes} < #{length(staged)} for #{inspect(members)}"
+        assert bytes >= length(staged) * 4096
+      end
+    end
+
+    # Directories a few deep over three names a level, so paths share
+    # prefixes; listed directories arrive before, between or after their
+    # files, and some never.
+    defp random_tree do
+      dirs =
+        for _ <- 1..:rand.uniform(12) do
+          for _ <- 1..:rand.uniform(5), do: "d#{:rand.uniform(3)}"
+        end
+
+      files = for {dir, i} <- Enum.with_index(dirs), do: {:file, dir ++ ["f#{i}"]}
+
+      listed =
+        for dir <- dirs,
+            :rand.uniform(2) == 1,
+            do: {:dir, Enum.take(dir, :rand.uniform(length(dir)))}
+
+      Enum.shuffle(files ++ listed)
+      |> Enum.map(fn
+        {:file, path} -> TarBomb.member("./data/" <> Enum.join(path, "/"), "0", "x")
+        {:dir, path} -> TarBomb.header("./data/" <> Enum.join(path, "/") <> "/", 0, "5", 0o755)
+      end)
+    end
+
+    defp needs(slug, gz) do
+      outer = Path.join(System.tmp_dir!(), "vagus-needs-#{System.unique_integer([:positive])}")
+
+      :ok =
+        :erl_tar.create(String.to_charlist(outer), [{String.to_charlist("./#{slug}.tar.gz"), gz}])
+
+      {:ok, %{needs: needs}} = Vagus.Backup.extract_addon_file(outer, slug)
+      File.rm!(outer)
+      needs
+    end
+  end
+
   describe "restore_partial/3 when the restore raises" do
     defmodule RaisingApp do
       @moduledoc false
@@ -989,22 +1092,25 @@ defmodule Vagus.BackupsTest do
       assert File.read!(Path.join(data_dir(dr, slug), name)) == "latin-1"
     end
 
-    # The data dir's mode is the restore's, never the archive's.
-    test "a data/. member does not set the data dir's mode", %{data_root: dr, server: server} do
-      slug = "core_rootmode"
-      install(slug, dr, :stopped)
+    # The data dir's mode is the restore's, never the archive's, whatever
+    # spelling of the root a member uses.
+    for root <- ["./data/./", "./data//./", "./data/./.", "./data///", "./data/.//"] do
+      test "a #{root} member does not set the data dir's mode", %{data_root: dr, server: server} do
+        slug = "core_rootmode"
+        install(slug, dr, :stopped)
 
-      tar =
-        TarBomb.member("./addon.json", "0", "{}") <>
-          TarBomb.header("./data/./", 0, "5", 0o777) <>
-          TarBomb.header("./data/sub/", 0, "5", 0o750) <> TarBomb.trailer()
+        tar =
+          TarBomb.member("./addon.json", "0", "{}") <>
+            TarBomb.header(unquote(root), 0, "5", 0o777) <>
+            TarBomb.header("./data/sub/", 0, "5", 0o750) <> TarBomb.trailer()
 
-      backup_slug = backup_with_gz(slug, :zlib.gzip(tar), server)
+        backup_slug = backup_with_gz(slug, :zlib.gzip(tar), server)
 
-      assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
-      mode = &Bitwise.band(File.stat!(&1).mode, 0o777)
-      assert mode.(data_dir(dr, slug)) == 0o700
-      assert mode.(Path.join(data_dir(dr, slug), "sub")) == 0o750
+        assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
+        mode = &Bitwise.band(File.stat!(&1).mode, 0o777)
+        assert mode.(data_dir(dr, slug)) == 0o700
+        assert mode.(Path.join(data_dir(dr, slug), "sub")) == 0o750
+      end
     end
 
     # Upstream writes app tars with Python's `tarfile`, pax by default.

@@ -388,6 +388,37 @@ defmodule Vagus.BackupTest do
     assert {:error, {:unsafe_path, "data/../escape.txt"}} = Backup.extract_addon(outer, "evil")
   end
 
+  # Where a member lands is what is checked, not how its name is spelled.
+  test "extract normalises data paths; the data root is never a member's to write" do
+    extract = fn members ->
+      inner =
+        Enum.join([TarBomb.member("./addon.json", "0", "{}") | members]) <> TarBomb.trailer()
+
+      Backup.extract_addon(
+        build_tar([{~c"./x.tar.gz", :zlib.gzip(inner)}], compressed: false),
+        "x"
+      )
+    end
+
+    roots =
+      for root <- ["./data/./", "./data//./", "./data/./.", "./data///", "./data/.//"],
+          do: TarBomb.header(root, 0, "5", 0o777)
+
+    files = [
+      TarBomb.member("./data//x/./y", "0", "1"),
+      TarBomb.header("./data/x//", 0, "5", 0o750)
+    ]
+
+    assert {:ok, %{dirs: [{"x", 0o750}], data: [{"x/y", "1"}]}} = expand(extract.(roots ++ files))
+
+    assert {:error, {:unsafe_path, "data/a/.."}} =
+             extract.([TarBomb.header("./data/a/../", 0, "5", 0o755)])
+
+    for root <- ["./data/.", "./data//./."] do
+      assert {:error, {:not_a_directory, _}} = extract.([TarBomb.member(root, "0", "x")])
+    end
+  end
+
   test "extract counts what writing the tree out needs, and reads a pre-POSIX directory" do
     inner =
       TarBomb.member("./addon.json", "0", "{}") <>

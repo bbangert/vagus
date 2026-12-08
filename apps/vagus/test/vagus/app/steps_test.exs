@@ -1408,21 +1408,26 @@ defmodule Vagus.App.StepsTest do
     end
 
     # A name too long for the filesystem fails for root too, unlike a mode.
-    test "a data dir it cannot remove is the step's error; the path is only logged", ctx do
-      File.mkdir_p!(ctx.data_root)
-      root = Path.join(ctx.data_root, String.duplicate("x", 300))
-      parent = Path.join([root, "addons", "data"])
-      data_dir = Path.join(parent, "test_app")
+    # Names on disk are bytes (a restore writes back what the backup held),
+    # and a log line that is not UTF-8 is dropped by the formatter.
+    for {label, name} <- [{"", "x"}, {", even one that is not UTF-8", <<0xE9>>}] do
+      test "a data dir it cannot remove is the step's error; the path is only logged#{label}",
+           ctx do
+        File.mkdir_p!(ctx.data_root)
+        root = Path.join(ctx.data_root, String.duplicate("x", 299) <> unquote(name))
+        parent = Path.join([root, "addons", "data"])
+        data_dir = Path.join(parent, "test_app")
 
-      input =
-        input(ctx, %{data_root: root, staging_dir: Path.join(parent, ".restore-test_app-1")})
+        input =
+          input(ctx, %{data_root: root, staging_dir: Path.join(parent, ".restore-test_app-1")})
 
-      log =
-        capture_log(fn ->
-          assert {:error, {:remove_data_dir, :enametoolong}} = Steps.run(:swap_data, input)
-        end)
+        log =
+          capture_log(fn ->
+            assert {:error, {:remove_data_dir, :enametoolong}} = Steps.run(:swap_data, input)
+          end)
 
-      assert log =~ data_dir
+        assert log =~ inspect(data_dir, binaries: :as_strings)
+      end
     end
   end
 
