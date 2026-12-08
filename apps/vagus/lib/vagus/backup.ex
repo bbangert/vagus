@@ -53,8 +53,11 @@ defmodule Vagus.Backup do
   @max_inner_compressed @max_inner_uncompressed + 1_048_576
 
   # An app's snapshot is refused at the size its restore can inflate
-  # (`@max_inner_uncompressed`), counted in tar bytes, so no backup is made
-  # that cannot be restored. Each entry is charged its header, a worst-case
+  # (`@max_inner_uncompressed`), counted in tar bytes. That bounds bytes only:
+  # restore also holds every member name as a charlist (~1.3 KB live per
+  # 55-char entry), under `Vagus.Targz.bounded/3`'s heap cap, so a snapshot of
+  # roughly 100k+ small files can be made yet not restored. Streaming the
+  # restore would lift this. Each entry is charged its header, a worst-case
   # PAX header for its name, and its 512-byte padding; the trailer is at
   # most a padding block and two zero blocks.
   @tar_block 512
@@ -316,6 +319,8 @@ defmodule Vagus.Backup do
       # Anything else can carry the decoded `addon.json`, the app's
       # passwords among its options, into an API error and the log.
       {:error, reason} when is_atom(reason) -> {:error, {:inner_tar, slug, reason}}
+      {:error, {:tar_read_failed, :killed}} -> {:error, {:inner_tar, slug, :memory_limit}}
+      {:error, {:tar_read_failed, :timeout}} -> {:error, {:inner_tar, slug, :timeout}}
       _malformed -> {:error, {:inner_tar, slug, :malformed}}
     end
   end

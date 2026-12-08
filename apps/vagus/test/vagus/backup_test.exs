@@ -328,6 +328,35 @@ defmodule Vagus.BackupTest do
     assert %{"addons" => [%{"slug" => "app_a"}, %{"slug" => "app_b"}]} = Jason.decode!(json)
   end
 
+  # The legitimate floor of the restore path: erl_tar holds every member name
+  # as a charlist, so entry count (not bytes) is what the heap cap limits.
+  # 50k 55-char names measured at ~half the cap; ~80k+ is where it is killed.
+  test "an app with many small files restores through the heap-bounded path" do
+    files = for i <- 1..50_000, do: {String.to_charlist("./data/#{pad(i)}"), "x"}
+    inner = build_tar([{~c"./addon.json", ~s({"version":"1"})} | files], compressed: true)
+    outer = build_tar([{~c"./x.tar.gz", inner}], compressed: false)
+
+    assert {:ok, %{data: data}} = Backup.extract_addon(outer, "x")
+    assert length(data) == 50_000
+  end
+
+  defp pad(i), do: String.pad_leading(Integer.to_string(i), 48, "d")
+
+  test "an inner tar past the restore heap bound names the memory limit, not malformed", %{
+    data: data
+  } do
+    path = Path.join(Path.dirname(data), "bomb.tar.gz")
+    File.write!(path, :zlib.gzip(Vagus.TestSupport.TarBomb.longname(20_000_000)))
+    s = %{slug: "b", name: "n", supervisor_version: "2026.07.3"}
+
+    capture_log(fn ->
+      assert {:error, {:inner_tar, "x", :memory_limit}} =
+               Backup.create(Map.put(s, :addons, [%{slug: "x", inner: path}]),
+                 to: Path.join(Path.dirname(data), "outer.tar")
+               )
+    end)
+  end
+
   test "extract_addon on an absent add-on → :not_in_backup", %{data: data} do
     tar = create!(spec(data))
     assert {:error, :not_in_backup} = Backup.extract_addon(tar, "core_ghost")

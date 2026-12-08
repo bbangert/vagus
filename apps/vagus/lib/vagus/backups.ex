@@ -396,12 +396,27 @@ defmodule Vagus.Backups do
          {:ok, options, start?} <- addon_fields(addon) do
       {:ok, {slug, options, start?, {dirs, data}}}
     else
-      {:error, {:invalid_slug, _}} -> {:error, "Addon #{slug} not in backup"}
-      {:error, :not_installed} -> {:error, "Addon #{slug} is not installed"}
-      {:error, :not_in_backup} -> {:error, "Addon #{slug} not in backup"}
-      {:error, :too_large} -> {:error, "Addon #{slug}'s backup data exceeds the restore size cap"}
+      {:error, {:invalid_slug, _}} ->
+        {:error, "Addon #{slug} not in backup"}
+
+      {:error, :not_installed} ->
+        {:error, "Addon #{slug} is not installed"}
+
+      {:error, :not_in_backup} ->
+        {:error, "Addon #{slug} not in backup"}
+
+      {:error, :too_large} ->
+        {:error, "Addon #{slug}'s backup data exceeds the restore size cap"}
+
+      {:error, {:tar_read_failed, :killed}} ->
+        {:error, "Addon #{slug}'s backup has too many files to restore within the memory limit"}
+
+      {:error, {:tar_read_failed, :timeout}} ->
+        {:error, "Addon #{slug}'s backup took too long to read"}
+
       # Anything else the extraction refuses is a crafted or broken tar.
-      {:error, _reason} -> {:error, "Addon #{slug}'s backup is malformed"}
+      {:error, _reason} ->
+        {:error, "Addon #{slug}'s backup is malformed"}
     end
   end
 

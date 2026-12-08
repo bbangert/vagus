@@ -735,7 +735,12 @@ defmodule Vagus.BackupsTest do
   defp backup_with_inner(slug, members, server) do
     inner = Path.join(System.tmp_dir!(), "vagus-inner-#{System.unique_integer([:positive])}")
     :ok = :erl_tar.create(String.to_charlist(inner), members, [:compressed])
+    gz = File.read!(inner)
+    File.rm!(inner)
+    backup_with_gz(slug, gz, server)
+  end
 
+  defp backup_with_gz(slug, gz, server) do
     backup_slug = "m#{System.unique_integer([:positive])}" |> String.slice(0, 8)
     backup_json = Jason.encode!(%{"slug" => backup_slug, "name" => "upload", "type" => "partial"})
     outer = Path.join(System.tmp_dir!(), "vagus-outer-#{System.unique_integer([:positive])}")
@@ -743,11 +748,10 @@ defmodule Vagus.BackupsTest do
     :ok =
       :erl_tar.create(String.to_charlist(outer), [
         {~c"./backup.json", backup_json},
-        {String.to_charlist("./#{slug}.tar.gz"), File.read!(inner)}
+        {String.to_charlist("./#{slug}.tar.gz"), gz}
       ])
 
     {:ok, ^backup_slug} = Backups.put_path(outer, server)
-    File.rm!(inner)
     File.rm!(outer)
     backup_slug
   end
@@ -809,6 +813,31 @@ defmodule Vagus.BackupsTest do
         assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "since"
         assert restore_leftovers(dr) == []
       end
+    end
+
+    test "an inner tar past the restore heap bound says so, not malformed", %{
+      data_root: dr,
+      server: server
+    } do
+      slug = "core_heavy"
+      install(slug, dr)
+      File.write!(Path.join(data_dir(dr, slug), "f.txt"), "since")
+      bomb = :zlib.gzip(Vagus.TestSupport.TarBomb.longname(20_000_000))
+      backup_slug = backup_with_gz(slug, bomb, server)
+      :ok = @backend.reset_calls()
+
+      capture_log(fn ->
+        assert {:error,
+                "Addon core_heavy's backup has too many files to restore within the memory limit"} =
+                 Backups.restore_partial(backup_slug, [slug],
+                   server: server,
+                   data_root: dr,
+                   backend: @backend
+                 )
+      end)
+
+      assert @backend.calls() == []
+      assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "since"
     end
 
     test "absent user, options and state are accepted", %{

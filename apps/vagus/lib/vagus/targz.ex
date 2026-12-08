@@ -31,18 +31,16 @@ defmodule Vagus.Targz do
   """
   @spec extract_capped(binary(), pos_integer()) ::
           {:ok, [{String.t(), binary()}]} | {:error, term()}
-  # `tar` is already capped by `gunzip_capped/2`; :memory never touches disk,
-  # and `bounded/3` covers the in-memory amplification the cap does not.
-  # sobelow_skip ["DOS.Tar"]
   def extract_capped(gz, max_bytes) when is_binary(gz) and is_integer(max_bytes) do
     with {:ok, tar} <- gunzip_capped(gz, max_bytes), do: untar(tar)
   end
 
   @doc "Extracts a plain tar to memory under `bounded/3`; the caller caps `tar`'s size."
   @spec untar(binary()) :: {:ok, [{String.t(), binary()}]} | {:error, term()}
-  # sobelow_skip ["DOS.Tar"]
   def untar(tar) when is_binary(tar), do: bounded(fn -> extract_memory(tar) end)
 
+  # :memory never touches disk and `bounded/3` covers the in-memory
+  # amplification the byte cap does not.
   # sobelow_skip ["DOS.Tar"]
   defp extract_memory(tar) do
     case :erl_tar.extract({:binary, tar}, [:memory]) do
