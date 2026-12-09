@@ -480,6 +480,30 @@ defmodule Vagus.BackupTest do
     end
   end
 
+  # A restore holds each app's options until it is done; a string that
+  # referenced the inflated tar would hold the whole tar with it.
+  test "addon.json strings do not reference the tar they were read from" do
+    long = String.duplicate("p", 100)
+    addon = Jason.encode!(%{"user" => %{"options" => %{"password" => long}}})
+
+    inner =
+      TarBomb.member("./addon.json", "0", addon) <>
+        TarBomb.member("./data/big", "0", String.duplicate("z", 100_000)) <> TarBomb.trailer()
+
+    outer = build_tar([{~c"./x.tar.gz", :zlib.gzip(inner)}], compressed: false)
+    path = Path.join(System.tmp_dir!(), "vagus-ref-#{System.unique_integer([:positive])}.tar")
+    File.write!(path, outer)
+    on_exit(fn -> File.rm(path) end)
+
+    for {:ok, %{addon: %{"user" => %{"options" => %{"password" => password}}}}} <- [
+          Backup.extract_addon(outer, "x"),
+          Backup.extract_addon_file(path, "x")
+        ] do
+      assert password == long
+      assert :binary.referenced_byte_size(password) == byte_size(long)
+    end
+  end
+
   # The scan logs why a backup is skipped; the document is not part of that.
   test "malformed JSON is named, never carried, in the reason" do
     secret = ~s({"password":"hunter2-secret")

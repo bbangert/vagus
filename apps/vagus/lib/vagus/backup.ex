@@ -264,9 +264,11 @@ defmodule Vagus.Backup do
   defp dir_entry(name), do: div(7 * (8 + div(byte_size(name) + 3, 4) * 4) + 2, 3) + 2
 
   # A `Jason.DecodeError` carries the document, an app's passwords among
-  # its options, to whatever logs or renders the reason.
+  # its options, to whatever logs or renders the reason. Strings are
+  # copied: `json` is a slice of the inflated tar, which a referenced
+  # option string would keep alive for as long as the options are held.
   defp decode_json(json, member) do
-    case Jason.decode(json) do
+    case Jason.decode(json, strings: :copy) do
       {:ok, _value} = ok -> ok
       {:error, %Jason.DecodeError{}} -> {:error, {:malformed, member}}
     end
@@ -423,7 +425,8 @@ defmodule Vagus.Backup do
   defp inner_meta(%{inner: path, slug: slug}) do
     with {:ok, %File.Stat{size: size}} <- File.stat(path),
          {:ok, [{_name, json}]} <- extract_addon_json(path),
-         {:ok, %{"version" => version, "system" => %{"name" => name}}} <- Jason.decode(json) do
+         {:ok, %{"version" => version, "system" => %{"name" => name}}} <-
+           decode_json(json, "addon.json") do
       # An MB float, not bytes — upstream's `Backup.size` unit (audit C5).
       # Raw division, no rounding: upstream's is `st_size / 1024 / 1024`.
       {:ok, %{"slug" => slug, "name" => name, "version" => version, "size" => size / 1_048_576}}

@@ -936,6 +936,27 @@ defmodule Vagus.BackupsTest do
 
   # The pre-flight estimate against what staging really writes: it may only
   # overestimate.
+  # The index holds every backup's `backup.json` for as long as it runs.
+  test "an index entry's strings are its own, not slices of what was read", %{
+    backup_dir: bd,
+    data_root: dr
+  } do
+    long = String.duplicate("n", 100)
+    backup_json = Jason.encode!(%{"slug" => "refs0001", "name" => long, "type" => "partial"})
+
+    :ok =
+      :erl_tar.create(String.to_charlist(Path.join(bd, "refs.tar")), [
+        {~c"./backup.json", backup_json}
+      ])
+
+    scanned = :"backups_scan_#{System.unique_integer([:positive])}"
+    {:ok, _pid} = Backups.start_link(name: scanned, dir: bd, data_root: dr)
+
+    {:ok, %{backup: %{"name" => name}}} = Backups.get("refs0001", scanned)
+    assert name == long
+    assert :binary.referenced_byte_size(name) == byte_size(long)
+  end
+
   describe "restore_partial/3 space estimate" do
     defmodule CountingApp do
       @moduledoc false
