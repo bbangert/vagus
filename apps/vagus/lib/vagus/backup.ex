@@ -60,6 +60,9 @@ defmodule Vagus.Backup do
   # and its 512-byte padding; the trailer is at most a padding block and two
   # zero blocks.
   @tar_block 512
+
+  # The ext4 and f2fs block size of the data partitions.
+  @fs_block 4096
   @tar_trailer 3 * @tar_block
 
   @doc """
@@ -132,8 +135,8 @@ defmodule Vagus.Backup do
   @doc """
   Extracts one app from a backup: the decoded `addon.json`, its inflated
   inner tar, already checked end to end, for `fold_data/3` to read the
-  `data/` tree from, and what writing that tree out `needs` on disk.
-  Returns `{:error, :not_in_backup}` if the app's inner tar is absent.
+  `data/` tree from, what writing that tree out `needs` on disk, and the
+  `digest` of the compressed inner tar it was read from. Returns `{:error, :not_in_backup}` if the app's inner tar is absent.
   """
   @spec extract_addon(binary(), String.t()) :: {:ok, extracted()} | {:error, term()}
   def extract_addon(tar, slug) when is_binary(tar) do
@@ -169,7 +172,8 @@ defmodule Vagus.Backup do
   @type extracted :: %{
           addon: term(),
           tar: binary(),
-          needs: %{bytes: non_neg_integer(), inodes: non_neg_integer()}
+          needs: %{bytes: non_neg_integer(), inodes: non_neg_integer()},
+          digest: binary()
         }
 
   # The shared inner half of `extract_addon/2` and `extract_addon_file/2`.
@@ -179,7 +183,7 @@ defmodule Vagus.Backup do
     with {:ok, tar} <- Vagus.Targz.gunzip_capped(inner_gz, @max_inner_uncompressed),
          {:ok, {json, needs}} <- Vagus.Targz.bounded(fn -> check_inner(tar) end),
          {:ok, addon} <- Jason.decode(json) do
-      {:ok, %{addon: addon, tar: tar, needs: needs}}
+      {:ok, %{addon: addon, tar: tar, needs: needs, digest: :crypto.hash(:sha256, inner_gz)}}
     end
   end
 
@@ -190,8 +194,9 @@ defmodule Vagus.Backup do
   # each, so the pass counts that too.
   defp check_inner(tar) do
     tar
-    |> Vagus.Tar.reduce({:ok, nil, %{bytes: 0, inodes: 0}, []}, fn entry,
-                                                                   {:ok, json, needs, prev} ->
+    |> Vagus.Tar.reduce({:ok, nil, %{bytes: @fs_block, inodes: 1}, []}, fn entry,
+                                                                           {:ok, json, needs,
+                                                                            prev} ->
       case data_entry(entry) do
         {:error, _reason} = error ->
           {:halt, error}
@@ -212,28 +217,47 @@ defmodule Vagus.Backup do
     end
   end
 
-  # Per file an inode and its 4 KiB blocks (the ext4 and f2fs block size),
-  # at least one; per directory an inode and a block, the parents staging's
-  # `mkdir_p` makes that the archive never lists included. Only the previous
-  # member's directory is kept: a directory not under it counts as new.
-  # Every directory is first reached by a member whose path leaves the
-  # previous one's, so none is missed; one re-entered after the walk left
-  # it counts again, which only overestimates.
+  # The staging dir itself is the first inode and block above. Per file, an
+  # inode and its blocks, at least one; per directory, an inode and its
+  # first block, the parents staging's `mkdir_p` makes that the archive never
+  # lists included; and per name, its entry in its parent directory. Only the previous member's directory is
+  # kept: a directory not under it counts as new. Every directory is first
+  # reached by a member whose path leaves the previous one's, so none is
+  # missed; one re-entered after the walk left it counts again, which only
+  # overestimates.
   defp needs({type, rel, data}, %{bytes: bytes, inodes: inodes}, prev) do
     segments = String.split(rel, "/")
 
-    {dir, files, blocks} =
+    {dir, file} =
       case type do
-        :dir -> {segments, 0, 0}
-        :file -> {Enum.drop(segments, -1), 1, max(div(byte_size(data) + 4095, 4096), 1)}
+        :dir -> {segments, nil}
+        :file -> {Enum.drop(segments, -1), {List.last(segments), data}}
       end
 
-    new_dirs = length(dir) - common_prefix(dir, prev)
-    {%{bytes: bytes + (blocks + new_dirs) * 4096, inodes: inodes + files + new_dirs}, dir}
+    new_dirs = Enum.drop(dir, common_prefix(dir, prev))
+    bytes = Enum.reduce(new_dirs, bytes, &(&2 + @fs_block + dir_entry(&1)))
+    inodes = inodes + length(new_dirs)
+
+    case file do
+      nil ->
+        {%{bytes: bytes, inodes: inodes}, dir}
+
+      {name, data} ->
+        blocks = max(div(byte_size(data) + @fs_block - 1, @fs_block), 1)
+        {%{bytes: bytes + blocks * @fs_block + dir_entry(name), inodes: inodes + 1}, dir}
+    end
   end
 
   defp common_prefix([same | a], [same | b]), do: 1 + common_prefix(a, b)
   defp common_prefix(_a, _b), do: 0
+
+  # An ext4 directory entry is 8 bytes and the name padded to 4. Past one
+  # block a directory is an htree, whose leaf split leaves each half at
+  # least half a block less one entry: (4084 / 2 - 264) / 4096 with the
+  # checksum tail and the longest entry, a fill of 3/7 or better, so 7/3 of
+  # the entry covers its leaf. 2 bytes cover the 8-byte index entry of a
+  # leaf holding 6 or more. The directory's first block is charged with it.
+  defp dir_entry(name), do: div(7 * (8 + div(byte_size(name) + 3, 4) * 4) + 2, 3) + 2
 
   defp addon_json(%{type: :regular, name: name, content: content}) do
     if strip_dot(name) == "addon.json", do: content

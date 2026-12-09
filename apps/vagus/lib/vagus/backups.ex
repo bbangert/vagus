@@ -208,10 +208,11 @@ defmodule Vagus.Backups do
   §A4). Every slug is checked before any app is touched: installed, and
   present and parseable in the tar, and that all of their data fits on the
   data filesystem (`opts[:free_space]`, a `path -> {:ok, %{bytes, inodes}}`
-  function, stands in for `df` in tests). Each app's data is then staged beside its
-  data dir and handed to its own `restore` operation (`Vagus.App.restore/5`).
-  The first failure aborts the rest as `{:error, {:restore, slug, reason}}`,
-  a busy app's `reason` being `:busy`.
+  function, stands in for `df` in tests). Each app's data is then read
+  again, staged beside its data dir and handed to its own `restore`
+  operation (`Vagus.App.restore/5`). The first failure aborts the rest as
+  `{:error, {:restore, slug, reason}}`, a busy app's `reason` being `:busy`
+  and one whose inner tar changed since it was checked `:backup_changed`.
   """
   @spec restore_partial(String.t(), [String.t()], keyword()) :: :ok | {:error, term()}
   # path is internal/config-derived, not request input
@@ -227,7 +228,7 @@ defmodule Vagus.Backups do
         # multi-GB backup no longer reads the whole tar into memory.
         with {:ok, prepared} <- preflight_restore(path, addon_slugs),
              :ok <- check_space(prepared, data_root, opts) do
-          restore_apps(prepared, data_root, opts)
+          restore_apps(path, prepared, data_root, opts)
         end
 
       :error ->
@@ -377,7 +378,9 @@ defmodule Vagus.Backups do
 
   # Validates every requested slug — charset, installed, present + parseable
   # in the backup — before returning; nothing has been stopped or written
-  # yet at this point, whichever slug (if any) fails.
+  # yet at this point, whichever slug (if any) fails. Each app's inflated tar
+  # (up to 256 MiB) is dropped once checked, so this holds one at a time,
+  # not every requested app's at once; staging reads it again.
   defp preflight_restore(path, addon_slugs) do
     addon_slugs
     |> Enum.reduce_while({:ok, []}, fn slug, {:ok, acc} ->
@@ -395,10 +398,10 @@ defmodule Vagus.Backups do
   defp preflight_addon(path, slug) do
     with :ok <- validate_slug(slug),
          :ok <- installed(slug),
-         {:ok, %{addon: addon, tar: tar, needs: needs}} <-
+         {:ok, %{addon: addon, needs: needs, digest: digest}} <-
            Vagus.Backup.extract_addon_file(path, slug),
          {:ok, options, start?} <- addon_fields(addon) do
-      {:ok, {slug, options, start?, tar, needs}}
+      {:ok, {slug, options, start?, needs, digest}}
     else
       {:error, {:invalid_slug, _}} ->
         {:error, "Addon #{slug} not in backup"}
@@ -481,7 +484,7 @@ defmodule Vagus.Backups do
       Enum.reduce(
         prepared,
         %{bytes: @space_headroom_bytes, inodes: @space_headroom_inodes},
-        fn {_slug, _options, _start?, _tar, n}, acc ->
+        fn {_slug, _options, _start?, n, _digest}, acc ->
           %{bytes: acc.bytes + n.bytes, inodes: acc.inodes + n.inodes}
         end
       )
@@ -538,9 +541,9 @@ defmodule Vagus.Backups do
 
   ## Internals — restore_partial: apply
 
-  defp restore_apps(prepared, data_root, opts) do
-    Enum.reduce_while(prepared, :ok, fn {slug, options, start?, tar, _needs}, :ok ->
-      case restore_app(slug, {options, start?}, tar, data_root, opts) do
+  defp restore_apps(path, prepared, data_root, opts) do
+    Enum.reduce_while(prepared, :ok, fn {slug, options, start?, _needs, digest}, :ok ->
+      case restore_app(slug, {options, start?}, {path, digest}, data_root, opts) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, {:restore, slug, reason}}}
       end
@@ -555,11 +558,12 @@ defmodule Vagus.Backups do
   # stands in for `Vagus.App` in tests.
   # path is internal/config-derived, not request input
   # sobelow_skip ["Traversal.FileModule"]
-  defp restore_app(slug, {options, start?}, tar, data_root, opts) do
+  defp restore_app(slug, {options, start?}, source, data_root, opts) do
     data_dir = Path.join([data_root, "addons", "data", slug])
     app = Keyword.get(opts, :app, App)
 
-    with {:ok, staging_dir} <- restore_dir(data_dir, 3) do
+    with {:ok, tar} <- reread(source, slug, opts),
+         {:ok, staging_dir} <- restore_dir(data_dir, 3) do
       try do
         case materialize(staging_dir, tar) do
           :ok -> app.restore(slug, staging_dir, options, start?, opts)
@@ -569,6 +573,28 @@ defmodule Vagus.Backups do
         File.rm_rf(staging_dir)
       end
     end
+  end
+
+  # The pre-flight checked what it read then, so the same inner tar is
+  # required now: one swapped or rewritten since would be staged unchecked
+  # against the space it needs. The read checks it end to end again all the
+  # same. `opts[:before_reread]` lets a test change the file in between.
+  defp reread({path, digest}, slug, opts) do
+    Keyword.get(opts, :before_reread, fn _slug -> :ok end).(slug)
+
+    case Vagus.Backup.extract_addon_file(path, slug) do
+      {:ok, %{tar: tar, digest: ^digest}} -> {:ok, tar}
+      {:ok, _other} -> changed(slug, path, :other_digest)
+      {:error, reason} -> changed(slug, path, reason)
+    end
+  end
+
+  defp changed(slug, path, reason) do
+    Logger.warning(
+      "Vagus.Backups: #{slug} in #{path} changed after it was checked: #{inspect(reason)}"
+    )
+
+    {:error, :backup_changed}
   end
 
   # `mkdir`, not `mkdir_p`: the counter restarts at every boot, and one left

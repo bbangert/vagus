@@ -732,7 +732,7 @@ defmodule Vagus.BackupsTest do
           {"bytes", %{bytes: 64 * 1024 * 1024, inodes: 1_000_000},
            "Not enough free space to restore: needs 65 MiB, 64 MiB available"},
           {"inodes", %{bytes: 1 <<< 40, inodes: 1_025},
-           "Not enough free space to restore: needs 1026 files, 1025 available"}
+           "Not enough free space to restore: needs 1027 files, 1025 available"}
         ] do
       test "data that does not fit the free #{label} fails in pre-flight", %{
         data_root: dr,
@@ -958,11 +958,11 @@ defmodule Vagus.BackupsTest do
         end) <> TarBomb.trailer()
 
       gz = :zlib.gzip(tar)
-      assert needs(slug, gz).inodes == 64 * 21
+      assert needs(slug, gz).inodes == 1 + 64 * 21
       backup_slug = backup_with_gz(slug, gz, server)
-      free = %{bytes: 1 <<< 40, inodes: 1024 + 64 * 21 - 1}
+      free = %{bytes: 1 <<< 40, inodes: 1024 + 1 + 64 * 21 - 1}
 
-      assert {:error, "Not enough free space to restore: needs 2368 files, 2367 available"} =
+      assert {:error, "Not enough free space to restore: needs 2369 files, 2368 available"} =
                Backups.restore_partial(backup_slug, [slug],
                  server: server,
                  data_root: dr,
@@ -1034,6 +1034,47 @@ defmodule Vagus.BackupsTest do
       {:ok, %{needs: needs}} = Vagus.Backup.extract_addon_file(outer, slug)
       File.rm!(outer)
       needs
+    end
+  end
+
+  # Staging reads each app's tar again; it must be the one pre-flight checked.
+  describe "restore_partial/3 when the backup changes after pre-flight" do
+    for {label, change} <- [
+          {"rewritten with other data", :rewrite},
+          {"deleted", :delete}
+        ] do
+      test "#{label}: the app stops with nothing staged or touched", %{
+        data_root: dr,
+        server: server
+      } do
+        slug = "core_swapped"
+        install(slug, dr)
+        File.write!(Path.join(data_dir(dr, slug), "f.txt"), "since")
+        backup_slug = backup_with_addon_json(slug, "{}", server)
+        {:ok, %{path: path}} = Backups.get(backup_slug, server)
+        other = backup_with_inner(slug, [{~c"./addon.json", "{}"}, {~c"./data/g", "x"}], server)
+        {:ok, %{path: other_path}} = Backups.get(other, server)
+        :ok = @backend.reset_calls()
+
+        change = fn ^slug ->
+          case unquote(change) do
+            :rewrite -> File.cp!(other_path, path)
+            :delete -> File.rm!(path)
+          end
+        end
+
+        assert {:error, {:restore, ^slug, :backup_changed}} =
+                 Backups.restore_partial(backup_slug, [slug],
+                   server: server,
+                   data_root: dr,
+                   backend: @backend,
+                   before_reread: change
+                 )
+
+        assert @backend.calls() == []
+        assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "since"
+        assert restore_leftovers(dr) == []
+      end
     end
   end
 

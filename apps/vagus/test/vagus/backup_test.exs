@@ -428,10 +428,46 @@ defmodule Vagus.BackupTest do
 
     outer = build_tar([{~c"./x.tar.gz", :zlib.gzip(inner)}], compressed: false)
 
-    assert {:ok, %{needs: %{inodes: 3, bytes: 16_384}}} =
+    # The staging dir, `old`, `e` and `f`'s two blocks, and a 30-byte entry
+    # each for `old`, `f` and `e`.
+    assert {:ok, %{needs: %{inodes: 4, bytes: 20_570}}} =
              result = Backup.extract_addon(outer, "x")
 
     assert {:ok, %{dirs: [{"old", 0o644}], data: [{"old/f", _}, {"e", ""}]}} = expand(result)
+  end
+
+  # One directory of 10k empty files: what the estimate charges beyond the
+  # files' own blocks and the staging dir's first block covers the directory
+  # ext4 builds. `measured` is the directory's size after `mke2fs -d` and
+  # `e2fsck -fD` (an htree at about 80% fill), `worst` every leaf at the
+  # least an htree split leaves it, (4084 / 2 - 264) bytes, plus its index.
+  for {len, measured} <- [{20, 356_352}, {55, 794_624}, {255, nil}] do
+    test "a 10k-entry directory of #{len}-byte names is charged at least its ext4 size" do
+      n = 10_000
+      name = fn i -> String.pad_leading("#{i}", unquote(len), "x") end
+      # A GNU long name, as a 255-byte one does not fit the header.
+      file = fn i ->
+        TarBomb.member("././@LongLink", "L", "./data/d/" <> name.(i)) <>
+          TarBomb.member("long", "0", "")
+      end
+
+      files = Enum.map_join(1..n, file)
+
+      inner =
+        TarBomb.member("./addon.json", "0", "{}") <>
+          TarBomb.header("./data/d/", 0, "5", 0o755) <> files <> TarBomb.trailer()
+
+      outer = build_tar([{~c"./x.tar.gz", :zlib.gzip(inner)}], compressed: false)
+      {:ok, %{needs: %{bytes: bytes}}} = Backup.extract_addon(outer, "x")
+      charged = bytes - 4096 - n * 4096
+
+      entry = 8 + div(unquote(len) + 3, 4) * 4
+      leaves = div(n * entry + 1777, 1778)
+      worst = (1 + leaves + div(leaves + 507, 508)) * 4096
+
+      assert charged >= worst
+      if unquote(measured), do: assert(charged >= unquote(measured))
+    end
   end
 
   # Upstream writes app tars with Python's `tarfile` (pax by default): the
