@@ -21,8 +21,10 @@ defmodule Vagus.Devices.WatcherTest do
     ctx
   end
 
-  # Every settle timer is handed to the test instead of being armed, so a
-  # test fires each one (or a stale one) exactly when the scenario needs it.
+  # Every settle timer, and the re-subscribe retry after the table's
+  # subscription is lost, is handed to the test instead of being armed, so a
+  # test fires each one (or a stale one) exactly when the scenario needs it
+  # rather than racing a real timer against its own receive timeout.
   defp start_watcher(ctx) do
     test = self()
 
@@ -41,12 +43,17 @@ defmodule Vagus.Devices.WatcherTest do
 
   defp put(ctx, path, value), do: PropertyTable.put(ctx.table, path, value)
 
-  defp armed(path, timeout \\ @receive_ms) do
-    assert_receive {:armed, dest, {:settled, ^path, _token} = msg}, timeout
+  defp armed(path) do
+    assert_receive {:armed, dest, {:settled, ^path, _token} = msg}, @receive_ms
     {dest, msg}
   end
 
   defp fire({dest, msg}), do: send(dest, msg)
+
+  defp resubscribe_armed do
+    assert_receive {:armed, dest, :resubscribe}, @receive_ms
+    {dest, :resubscribe}
+  end
 
   defp device_props, do: %{"subsystem" => "usb", "devtype" => "usb_device", "busnum" => "001"}
 
@@ -187,13 +194,18 @@ defmodule Vagus.Devices.WatcherTest do
     remove_ftdi(ctx)
     # Killed, so its :DOWN comes before its registry partition's exit; the
     # test supervisor starts it again.
-    Process.exit(GenServer.whereis(ctx.table), :kill)
-
-    assert_receive {:device, :removed, "usb:1-1.2"}, 3_000
+    table = GenServer.whereis(ctx.table)
+    Process.exit(table, :kill)
+    eventually(fn -> table_ready?(ctx, table) end)
 
     # The :DOWN and the exit both say the subscription is gone; acting on
-    # each would register twice.
-    refute_receive {:device, _, _}, 1_200
+    # each would arm two retries and register twice.
+    retry = resubscribe_armed()
+    refute_receive {:armed, _, :resubscribe}, 50
+    fire(retry)
+
+    assert_receive {:device, :removed, "usb:1-1.2"}, @receive_ms
+    refute_receive {:device, _, _}, 50
     assert registrations(ctx) == 1
 
     ftdi(ctx)
@@ -204,7 +216,20 @@ defmodule Vagus.Devices.WatcherTest do
     refute_receive {:device, _, _}, 50
   end
 
-  # The table keeps its contents; only the subscription goes.
+  # The test supervisor's restart of a killed table is complete: a new
+  # process under its name, with the registry's matcher in place (the last
+  # thing the table puts up), so a re-subscribe fired now succeeds.
+  defp table_ready?(ctx, old) do
+    pid = GenServer.whereis(ctx.table)
+    registry = PropertyTable.Supervisor.registry_name(ctx.table)
+    pid not in [nil, old] and match?({:ok, _}, Registry.meta(registry, :matcher))
+  rescue
+    ArgumentError -> false
+  end
+
+  # The table keeps its contents; only the subscription goes. Returns once
+  # the registry has its partition back, so a re-subscribe fired after this
+  # finds the registry ready rather than mid-restart.
   defp kill_partition(ctx) do
     registry = PropertyTable.Supervisor.registry_name(ctx.table)
     [{_, partition, _, _}] = Supervisor.which_children(registry)
@@ -212,10 +237,18 @@ defmodule Vagus.Devices.WatcherTest do
     Process.exit(partition, :kill)
     assert_receive {:DOWN, ^ref, :process, _, :killed}, @receive_ms
     assert Process.alive?(GenServer.whereis(ctx.table))
+
+    eventually(fn ->
+      match?(
+        [{_, pid, _, _}] when is_pid(pid) and pid != partition,
+        Supervisor.which_children(registry)
+      )
+    end)
   end
 
   test "a restart of the table's registry alone is re-subscribed", ctx do
     kill_partition(ctx)
+    fire(resubscribe_armed())
 
     eventually(fn -> registrations(ctx) == 1 end)
     ftdi(ctx)
@@ -234,8 +267,9 @@ defmodule Vagus.Devices.WatcherTest do
     remove_ftdi(ctx)
     ftdi(ctx, "1-1.2", %{"devnum" => "6"}, "ttyUSB1")
     kill_partition(ctx)
+    fire(resubscribe_armed())
 
-    assert_receive {:device, :removed, "usb:1-1.2"}, 3_000
+    assert_receive {:device, :removed, "usb:1-1.2"}, @receive_ms
     fire(armed(uevent_path("1-1.2")))
     assert_receive {:device, :added, %{id: "usb:1-1.2", devnum: 6} = device}, @receive_ms
     assert Enum.any?(device.nodes, &(&1.class == :tty and Path.basename(&1.path) == "ttyUSB1"))
@@ -246,8 +280,9 @@ defmodule Vagus.Devices.WatcherTest do
     ftdi(ctx)
     File.rm!(Path.join(ctx.sysfs_root, "class/tty/ttyUSB0"))
     kill_partition(ctx)
+    fire(resubscribe_armed())
 
-    first = armed(uevent_path("1-1.2"), 3_000)
+    first = armed(uevent_path("1-1.2"))
     refute_received {:device, _, _}
 
     ftdi_tty(ctx)
@@ -275,7 +310,8 @@ defmodule Vagus.Devices.WatcherTest do
     fire(stale)
     refute_receive {:device, _, _}, 50
 
-    fresh = armed(path, 3_000)
+    fire(resubscribe_armed())
+    fresh = armed(path)
     fire(fresh)
     assert_receive {:device, :added, %{id: "usb:1-1.2"} = device}, @receive_ms
     assert Enum.map(device.nodes, & &1.class) == [:usb, :tty]
@@ -296,6 +332,7 @@ defmodule Vagus.Devices.WatcherTest do
     Process.exit(holder, :kill)
     eventually(fn -> Process.whereis(ctx.table) == nil end)
     start_supervised!({PropertyTable, name: ctx.table})
+    fire(resubscribe_armed())
 
     eventually(fn -> registrations(ctx) == 1 end)
     ftdi(ctx)
