@@ -9,6 +9,10 @@ defmodule Vagus.Backup do
   `./backup.json` (plaintext, always) + one `./<slug>.tar.gz` per add-on. Each
   add-on inner tar (`arcname="."`, gzipped) holds `addon.json`
   (`{user, system, version, state}`) and `data/` (the add-on's `/data`).
+  A restore reads only `addon.json` and the regular files and directories
+  under `data/`, however their names are spelled; every other member
+  (absolute names, other paths, links, devices) is ignored, as it always
+  was, and a `..` in any name refuses the tar.
 
   `backup.json` carries the §A4 `SCHEMA_BACKUP` fields (key is `addons`,
   `version: 2`, `protected: false`). Both tars are written straight to their
@@ -269,7 +273,7 @@ defmodule Vagus.Backup do
   end
 
   defp addon_json(%{type: :regular, name: name, content: content}) do
-    if strip_dot(name) == "addon.json", do: content
+    if classify(name) == :addon_json, do: content
   end
 
   defp addon_json(_entry), do: nil
@@ -305,31 +309,45 @@ defmodule Vagus.Backup do
   end
 
   # A hostile backup must not write outside the app's dir when a restore
-  # materializes these as root (zip-slip). Paths come out normalised, empty
-  # and `.` segments dropped as the write-out's join would, so what is
-  # checked is where the member lands, not how its name is spelled.
-  defp data_entry(%{type: type, name: name} = entry) when type in [:regular, :directory] do
-    case strip_dot(name) do
-      "data/" <> rel ->
-        data_item(type, rel |> String.split("/") |> Enum.reject(&(&1 in ["", "."])), entry)
-
-      _outside_data ->
-        :skip
+  # materializes these as root (zip-slip).
+  defp data_entry(%{type: type, name: name} = entry) do
+    case classify(name) do
+      {:unsafe, path} -> {:error, {:unsafe_path, path}}
+      {:data, segments} when type in [:regular, :directory] -> data_item(type, segments, entry)
+      _other -> :skip
     end
   end
 
-  defp data_entry(_entry), do: :skip
-
-  defp data_item(type, segments, %{name: name} = entry) do
+  defp data_item(type, segments, entry) do
     cond do
-      ".." in segments -> {:error, {:unsafe_path, String.trim_trailing(strip_dot(name), "/")}}
       # The staging dir itself, which becomes the app's data dir. Its mode
       # is the restore's to set, not the archive's.
       segments == [] and type == :directory -> :skip
-      segments == [] -> {:error, {:not_a_directory, strip_dot(name)}}
+      segments == [] -> {:error, {:not_a_directory, "data"}}
       type == :directory -> {:dir, Enum.join(segments, "/"), entry.mode}
       true -> {:file, Enum.join(segments, "/"), entry.content}
     end
+  end
+
+  # The one reading of an inner tar's member names. Empty and `.` segments
+  # are dropped, as the write-out's join drops them, so what is matched is
+  # where a member lands, however it is spelled. A `..` anywhere refuses the
+  # tar; an absolute name is outside the app, as `:erl_tar` left it.
+  defp classify(name) do
+    case segments(name) do
+      :absolute -> :outside
+      {:unsafe, path} -> {:unsafe, path}
+      {:ok, ["addon.json"]} -> :addon_json
+      {:ok, ["data" | rest]} -> {:data, rest}
+      {:ok, _other} -> :outside
+    end
+  end
+
+  defp segments("/" <> _absolute), do: :absolute
+
+  defp segments(name) do
+    segments = name |> String.split("/") |> Enum.reject(&(&1 in ["", "."]))
+    if ".." in segments, do: {:unsafe, Enum.join(segments, "/")}, else: {:ok, segments}
   end
 
   ## backup.json
@@ -736,7 +754,7 @@ defmodule Vagus.Backup do
   # contributes no content in memory mode, so it could stand in as the
   # "small" entry.
   defp find_table_entry(entries, wanted) do
-    case Enum.filter(entries, fn {name, _type, _size} -> strip_dot(name) == wanted end) do
+    case Enum.filter(entries, fn {name, _type, _size} -> segments(name) == {:ok, [wanted]} end) do
       [{name, :regular, size}] -> {:ok, {name, size}}
       [] -> :error
       [{_name, _type, _size}] -> {:error, {:not_a_regular_file, wanted}}
@@ -760,15 +778,15 @@ defmodule Vagus.Backup do
              {:files, [String.to_charlist(stored_name)]}
            ]) do
         {:ok, [{_name, content}]} -> {:ok, content}
-        {:ok, _other} -> {:error, {:missing_member, strip_dot(stored_name)}}
+        {:ok, _other} -> {:error, {:missing_member, Path.basename(stored_name)}}
         {:error, reason} -> {:error, {:untar, reason}}
       end
     end)
   end
 
-  # Members may be stored `./name` or `name`; match on the `./`-stripped form.
+  # Members may be stored `./name`, `name` or any other spelling of it.
   defp member(entries, name) do
-    case Enum.find(entries, fn {n, _} -> strip_dot(n) == name end) do
+    case Enum.find(entries, fn {n, _} -> segments(n) == {:ok, [name]} end) do
       {_n, content} -> {:ok, content}
       nil -> :error
     end
@@ -780,8 +798,6 @@ defmodule Vagus.Backup do
       :error -> {:error, {:missing_member, name}}
     end
   end
-
-  defp strip_dot(name), do: String.replace_prefix(name, "./", "")
 
   defp iso8601_now, do: DateTime.utc_now() |> DateTime.to_iso8601()
 end

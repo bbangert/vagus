@@ -419,6 +419,67 @@ defmodule Vagus.BackupTest do
     end
   end
 
+  # Every spelling of a member name is read by where it lands. `main` is
+  # what `:erl_tar` made of it before; the two `..` names it ignored are
+  # refused now, and absolute names stay outside the app.
+  @spellings [
+    {"data/f", "0", {:ok, [file: "f"]}},
+    {"./data/f", "0", {:ok, [file: "f"]}},
+    {"././data/f", "0", {:ok, [file: "f"]}},
+    {".//data/f", "0", {:ok, [file: "f"]}},
+    {"./data/./f", "0", {:ok, [file: "f"]}},
+    {"/data/f", "0", {:ok, []}},
+    {"./x/../data/f", "0", {:error, {:unsafe_path, "x/../data/f"}}},
+    {"data/../f", "0", {:error, {:unsafe_path, "data/../f"}}},
+    {"data", "5", {:ok, []}},
+    {"./data/", "5", {:ok, []}},
+    {"././data/sub/", "5", {:ok, [dir: "sub"]}},
+    {"./other/f", "0", {:ok, []}}
+  ]
+
+  for {name, type, expected} <- @spellings do
+    test "a #{type} member #{name} reads as #{inspect(expected)}" do
+      inner =
+        TarBomb.member("./addon.json", "0", "{}") <>
+          TarBomb.member(
+            unquote(name),
+            unquote(type),
+            if(unquote(type) == "5", do: "", else: "1")
+          ) <>
+          TarBomb.trailer()
+
+      outer = build_tar([{~c"./x.tar.gz", :zlib.gzip(inner)}], compressed: false)
+
+      read =
+        with {:ok, %{tar: tar}} <- Backup.extract_addon(outer, "x"),
+             {:ok, items} <-
+               Backup.fold_data(tar, [], &{:cont, [{elem(&1, 0), elem(&1, 1)} | &2]}),
+             do: {:ok, Enum.reverse(items)}
+
+      assert read == unquote(Macro.escape(expected))
+    end
+  end
+
+  for {name, expected} <- [
+        {"addon.json", :ok},
+        {"./addon.json", :ok},
+        {"././addon.json", :ok},
+        {".//addon.json", :ok},
+        {"/addon.json", {:error, {:missing_member, "addon.json"}}},
+        {"./x/../addon.json", {:error, {:unsafe_path, "x/../addon.json"}}},
+        {"data/../addon.json", {:error, {:unsafe_path, "data/../addon.json"}}}
+      ] do
+    test "an addon.json stored as #{name} reads as #{inspect(expected)}" do
+      inner = TarBomb.member(unquote(name), "0", ~s({"v":1})) <> TarBomb.trailer()
+      outer = build_tar([{~c"./x.tar.gz", :zlib.gzip(inner)}], compressed: false)
+
+      case unquote(Macro.escape(expected)) do
+        :ok -> assert {:ok, %{addon: %{"v" => 1}}} = Backup.extract_addon(outer, "x")
+        error -> assert Backup.extract_addon(outer, "x") == error
+      end
+    end
+  end
+
   # The scan logs why a backup is skipped; the document is not part of that.
   test "malformed JSON is named, never carried, in the reason" do
     secret = ~s({"password":"hunter2-secret")

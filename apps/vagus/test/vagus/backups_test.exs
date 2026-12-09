@@ -1170,6 +1170,26 @@ defmodule Vagus.BackupsTest do
       end
     end
 
+    # However a writer spells them, both are read: a restore must never
+    # replace an app's data without a file its backup held.
+    test "members stored as ././addon.json and ././data/f restore", %{
+      data_root: dr,
+      server: server
+    } do
+      slug = "core_dotdot"
+      install(slug, dr, :stopped)
+
+      # Without `addon.json` the restore is refused as malformed.
+      tar =
+        TarBomb.member("././addon.json", "0", "{}") <>
+          TarBomb.member("././data/f", "0", "kept") <> TarBomb.trailer()
+
+      backup_slug = backup_with_gz(slug, :zlib.gzip(tar), server)
+
+      assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
+      assert File.read!(Path.join(data_dir(dr, slug), "f")) == "kept"
+    end
+
     # Upstream writes app tars with Python's `tarfile`, pax by default.
     test "an app tar written by Python's tarfile restores", %{data_root: dr, server: server} do
       slug = "core_python"
