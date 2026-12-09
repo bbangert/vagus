@@ -67,6 +67,38 @@ defmodule Vagus.Backend.Host.DiskUsage do
     end
   end
 
+  @doc """
+  Free inodes on `path`'s filesystem, from `df -P -i`: `{:ok, :unlimited}`
+  where the filesystem reports none (btrfs, overlay: it allocates them as
+  it goes), `{:error, reason}` if `df` failed or did not return. `opts` as
+  `usage_gb/2`, `:df` taking the path and returning `df -P -i`'s output.
+  """
+  @spec read_free_inodes(String.t(), keyword()) ::
+          {:ok, non_neg_integer() | :unlimited} | {:error, :timeout | :df_failed}
+  def read_free_inodes(path, opts \\ []) do
+    case df(path, Keyword.put_new(opts, :df, &run_df_inodes/1)) do
+      :timeout -> {:error, :timeout}
+      {output, 0} -> parse_free_inodes(output)
+      _error -> {:error, :df_failed}
+    end
+  end
+
+  defp run_df_inodes(path), do: System.cmd("df", ["-P", "-i", path], stderr_to_stdout: true)
+
+  @doc "Pure parser for `df -P -i`'s output."
+  @spec parse_free_inodes(String.t()) ::
+          {:ok, non_neg_integer() | :unlimited} | {:error, :df_failed}
+  def parse_free_inodes(output) do
+    with [_header, data_line | _rest] <- String.split(output, "\n", trim: true),
+         [_filesystem, total, _used, free | _rest] <- String.split(data_line, ~r/\s+/, trim: true),
+         {total, ""} <- Integer.parse(total),
+         {free, ""} <- Integer.parse(free) do
+      {:ok, if(total == 0, do: :unlimited, else: free)}
+    else
+      _other -> {:error, :df_failed}
+    end
+  end
+
   # `System.cmd/3` has no timeout, so the deadline is a task's. Killing it
   # closes the port; the `df` process itself is not signalled. That is
   # accepted: a `df` stuck in uninterruptible I/O would not die to a signal

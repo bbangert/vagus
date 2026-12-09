@@ -3627,6 +3627,9 @@ defmodule Vagus.API.Router do
   defp restore_error_message({:restore, addon_slug, :shutting_down}),
     do: "Restore of addon #{addon_slug} was interrupted: the system is shutting down"
 
+  defp restore_error_message({:restore, addon_slug, :backup_changed}),
+    do: "Restore of addon #{addon_slug} stopped: the backup changed after it was checked"
+
   defp restore_error_message({:restore, addon_slug, {:staging, reason}}),
     do: "Restore of addon #{addon_slug} could not stage its data: #{inspect(reason)}"
 

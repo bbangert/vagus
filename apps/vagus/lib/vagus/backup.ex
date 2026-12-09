@@ -9,6 +9,10 @@ defmodule Vagus.Backup do
   `./backup.json` (plaintext, always) + one `./<slug>.tar.gz` per add-on. Each
   add-on inner tar (`arcname="."`, gzipped) holds `addon.json`
   (`{user, system, version, state}`) and `data/` (the add-on's `/data`).
+  A restore reads only `addon.json` and the regular files and directories
+  under `data/`, however their names are spelled; every other member
+  (absolute names, other paths, links, devices) is ignored, as it always
+  was, and a `..` in any name refuses the tar.
 
   `backup.json` carries the §A4 `SCHEMA_BACKUP` fields (key is `addons`,
   `version: 2`, `protected: false`). Both tars are written straight to their
@@ -53,14 +57,16 @@ defmodule Vagus.Backup do
   @max_inner_compressed @max_inner_uncompressed + 1_048_576
 
   # An app's snapshot is refused at the size its restore can inflate
-  # (`@max_inner_uncompressed`), counted in tar bytes. That bounds bytes only:
-  # restore also holds every member name as a charlist (~1.3 KB live per
-  # 55-char entry), under `Vagus.Targz.bounded/3`'s heap cap, so a snapshot of
-  # roughly 100k+ small files can be made yet not restored. Streaming the
-  # restore would lift this. Each entry is charged its header, a worst-case
-  # PAX header for its name, and its 512-byte padding; the trailer is at
-  # most a padding block and two zero blocks.
+  # (`@max_inner_uncompressed`), counted in tar bytes. That is the whole bound
+  # a restore needs: it holds the inflated tar and walks it one member at a
+  # time (`Vagus.Tar`), so its memory does not grow with the member count.
+  # Each entry is charged its header, a worst-case PAX header for its name,
+  # and its 512-byte padding; the trailer is at most a padding block and two
+  # zero blocks.
   @tar_block 512
+
+  # The ext4 and f2fs block size of the data partitions.
+  @fs_block 4096
   @tar_trailer 3 * @tar_block
 
   @doc """
@@ -106,7 +112,7 @@ defmodule Vagus.Backup do
     with :ok <- guard_outer_size(tar),
          {:ok, entries} <- untar_plain(tar),
          {:ok, json} <- fetch_member(entries, "backup.json"),
-         {:ok, backup} <- Jason.decode(json) do
+         {:ok, backup} <- decode_json(json, "backup.json") do
       {:ok, %{backup: backup, members: Enum.map(entries, fn {name, _} -> name end)}}
     end
   end
@@ -122,7 +128,7 @@ defmodule Vagus.Backup do
          {:ok, {name, size}} <- find_table_entry(entries, "backup.json"),
          :ok <- guard_member_size(size, @max_backup_json),
          {:ok, json} <- extract_one(path, name),
-         {:ok, backup} <- Jason.decode(json) do
+         {:ok, backup} <- decode_json(json, "backup.json") do
       {:ok, %{backup: backup, members: Enum.map(entries, fn {n, _type, _size} -> n end)}}
     else
       :error -> {:error, {:missing_member, "backup.json"}}
@@ -131,14 +137,12 @@ defmodule Vagus.Backup do
   end
 
   @doc """
-  Extracts one add-on from a backup: the decoded `addon.json`, its `data/`
-  files as `[{relative_path, content}]` and its directories as
-  `[{relative_path, mode}]`. Returns `{:error, :not_in_backup}` if
-  the add-on's inner tar is absent.
+  Extracts one app from a backup: the decoded `addon.json`, its inflated
+  inner tar, already checked end to end, for `fold_data/3` to read the
+  `data/` tree from, what writing that tree out `needs` on disk, and the
+  `digest` of the compressed inner tar it was read from. Returns `{:error, :not_in_backup}` if the app's inner tar is absent.
   """
-  @spec extract_addon(binary(), String.t()) ::
-          {:ok, %{addon: term(), data: [{String.t(), binary()}], dirs: [{String.t(), integer()}]}}
-          | {:error, term()}
+  @spec extract_addon(binary(), String.t()) :: {:ok, extracted()} | {:error, term()}
   def extract_addon(tar, slug) when is_binary(tar) do
     with :ok <- guard_outer_size(tar),
          {:ok, entries} <- untar_plain(tar),
@@ -156,9 +160,7 @@ defmodule Vagus.Backup do
   `Vagus.Targz.extract_capped/2` the authoritative uncompressed guard),
   never the whole outer tar.
   """
-  @spec extract_addon_file(Path.t(), String.t()) ::
-          {:ok, %{addon: term(), data: [{String.t(), binary()}], dirs: [{String.t(), integer()}]}}
-          | {:error, term()}
+  @spec extract_addon_file(Path.t(), String.t()) :: {:ok, extracted()} | {:error, term()}
   def extract_addon_file(path, slug) do
     with {:ok, entries} <- table(path),
          {:ok, {name, size}} <- find_table_entry(entries, "#{slug}.tar.gz"),
@@ -171,71 +173,183 @@ defmodule Vagus.Backup do
     end
   end
 
-  # The shared inner half of `extract_addon/2` and `extract_addon_file/2`:
-  # capped gunzip, `addon.json`, zip-slip-guarded `data/` collection.
+  @type extracted :: %{
+          addon: term(),
+          tar: binary(),
+          needs: %{bytes: non_neg_integer(), inodes: non_neg_integer()},
+          digest: binary()
+        }
+
+  # The shared inner half of `extract_addon/2` and `extract_addon_file/2`.
+  # The walk is O(1) beyond the tar, so `bounded/3` is only the safety net
+  # (and the deadline) here, not what stops a forged header.
   defp decode_addon_inner(inner_gz) do
     with {:ok, tar} <- Vagus.Targz.gunzip_capped(inner_gz, @max_inner_uncompressed),
-         {:ok, inner} <- untar_plain(tar),
-         {:ok, addon_json} <- fetch_member(inner, "addon.json"),
-         {:ok, addon} <- Jason.decode(addon_json),
-         {:ok, data} <- collect_data(inner),
-         {:ok, dirs} <- directories(tar) do
-      {:ok, %{addon: addon, data: data, dirs: dirs}}
+         {:ok, {json, needs}} <- Vagus.Targz.bounded(fn -> check_inner(tar) end),
+         {:ok, addon} <- decode_json(json, "addon.json") do
+      {:ok, %{addon: addon, tar: tar, needs: needs, digest: :crypto.hash(:sha256, inner_gz)}}
     end
   end
 
-  @doc false
-  # Memory extraction drops directory members, so they are read from the
-  # table: `[{relative_path, mode}]`, guarded as `collect_data/1` is. The
-  # cap bounds the tar's bytes, not the names and tuples a directory-heavy
-  # one makes, so the pass runs `bounded/3`. `heap_words` is for tests.
-  @spec directories(binary(), pos_integer()) ::
-          {:ok, [{String.t(), integer()}]} | {:error, term()}
-  def directories(tar, heap_words \\ Vagus.Targz.read_heap_words()),
-    do:
-      Vagus.Targz.bounded(fn -> collect_dirs(tar) end, Vagus.Targz.read_timeout_ms(), heap_words)
+  # One full pass, so a tar that fails anywhere (a header, a path) fails
+  # before a restore stages any of it. The first `addon.json` wins, as it
+  # did when the members came back as a list. A tar's bytes do not bound
+  # what writing it out takes, empty files and directories being a header
+  # each, so the pass counts that too.
+  defp check_inner(tar) do
+    tar
+    |> Vagus.Tar.reduce({:ok, nil, %{bytes: @fs_block, inodes: 1}, []}, fn entry,
+                                                                           {:ok, json, needs,
+                                                                            prev} ->
+      case data_entry(entry) do
+        {:error, _reason} = error ->
+          {:halt, error}
 
-  defp collect_dirs(tar) do
-    case :erl_tar.table({:binary, tar}, [:verbose]) do
-      {:ok, entries} ->
-        entries
-        |> Enum.filter(&match?({_name, :directory, _, _, _, _, _}, &1))
-        |> Enum.reduce_while({:ok, []}, fn {name, _, _, _, mode, _, _}, {:ok, acc} ->
-          rel = name |> to_string() |> strip_dot() |> String.trim_trailing("/")
+        :skip ->
+          {:cont, {:ok, json || addon_json(entry), needs, prev}}
 
-          cond do
-            not String.starts_with?(rel, "data/") -> {:cont, {:ok, acc}}
-            unsafe_path?(rel) -> {:halt, {:error, {:unsafe_path, rel}}}
-            true -> {:cont, {:ok, [{String.replace_prefix(rel, "data/", ""), mode} | acc]}}
-          end
-        end)
-        |> case do
-          {:ok, dirs} -> {:ok, Enum.reverse(dirs)}
-          error -> error
-        end
-
-      {:error, reason} ->
-        {:error, {:untar, reason}}
-    end
-  end
-
-  # `data/` files as {relpath, content}, rejecting any member that escapes the
-  # add-on dir (`..`/absolute) — a hostile backup must not write outside /data
-  # when a future restore materializes these as root (zip-slip).
-  defp collect_data(inner) do
-    Enum.reduce_while(inner, {:ok, []}, fn {name, content}, {:ok, acc} ->
-      rel = strip_dot(name)
-
-      cond do
-        not String.starts_with?(rel, "data/") -> {:cont, {:ok, acc}}
-        unsafe_path?(rel) -> {:halt, {:error, {:unsafe_path, rel}}}
-        true -> {:cont, {:ok, [{String.replace_prefix(rel, "data/", ""), content} | acc]}}
+        item ->
+          {needs, prev} = needs(item, needs, prev)
+          {:cont, {:ok, json || addon_json(entry), needs, prev}}
       end
     end)
+    |> case do
+      {:ok, {:ok, nil, _needs, _prev}} -> {:error, {:missing_member, "addon.json"}}
+      {:ok, {:ok, json, needs, _prev}} -> {:ok, {json, needs}}
+      {:ok, error} -> error
+      error -> error
+    end
   end
 
-  defp unsafe_path?(path) do
-    String.starts_with?(path, "/") or ".." in Path.split(path)
+  # The staging dir itself is the first inode and block above. Per file, an
+  # inode and its blocks, at least one; per directory, an inode and its
+  # first block, the parents staging's `mkdir_p` makes that the archive never
+  # lists included; and per name, its entry in its parent directory. Only the previous member's directory is
+  # kept: a directory not under it counts as new. Every directory is first
+  # reached by a member whose path leaves the previous one's, so none is
+  # missed; one re-entered after the walk left it counts again, which only
+  # overestimates.
+  defp needs({type, rel, data}, %{bytes: bytes, inodes: inodes}, prev) do
+    segments = String.split(rel, "/")
+
+    {dir, file} =
+      case type do
+        :dir -> {segments, nil}
+        :file -> {Enum.drop(segments, -1), {List.last(segments), data}}
+      end
+
+    new_dirs = Enum.drop(dir, common_prefix(dir, prev))
+    bytes = Enum.reduce(new_dirs, bytes, &(&2 + @fs_block + dir_entry(&1)))
+    inodes = inodes + length(new_dirs)
+
+    case file do
+      nil ->
+        {%{bytes: bytes, inodes: inodes}, dir}
+
+      {name, data} ->
+        blocks = max(div(byte_size(data) + @fs_block - 1, @fs_block), 1)
+        {%{bytes: bytes + blocks * @fs_block + dir_entry(name), inodes: inodes + 1}, dir}
+    end
+  end
+
+  defp common_prefix([same | a], [same | b]), do: 1 + common_prefix(a, b)
+  defp common_prefix(_a, _b), do: 0
+
+  # An ext4 directory entry is 8 bytes and the name padded to 4. Past one
+  # block a directory is an htree, whose leaf split leaves each half at
+  # least half a block less one entry: (4084 / 2 - 264) / 4096 with the
+  # checksum tail and the longest entry, a fill of 3/7 or better, so 7/3 of
+  # the entry covers its leaf. 2 bytes cover the 8-byte index entry of a
+  # leaf holding 6 or more. The directory's first block is charged with it.
+  defp dir_entry(name), do: div(7 * (8 + div(byte_size(name) + 3, 4) * 4) + 2, 3) + 2
+
+  # A `Jason.DecodeError` carries the document, an app's passwords among
+  # its options, to whatever logs or renders the reason. Strings are
+  # copied: `json` is a slice of the inflated tar, which a referenced
+  # option string would keep alive for as long as the options are held.
+  defp decode_json(json, member) do
+    case Jason.decode(json, strings: :copy) do
+      {:ok, _value} = ok -> ok
+      {:error, %Jason.DecodeError{}} -> {:error, {:malformed, member}}
+    end
+  end
+
+  defp addon_json(%{type: :regular, name: name, content: content}) do
+    if classify(name) == :addon_json, do: content
+  end
+
+  defp addon_json(_entry), do: nil
+
+  @type data_item ::
+          {:dir, String.t(), non_neg_integer()} | {:file, String.t(), binary()}
+
+  @doc """
+  Reduces over the `data/` tree of a tar from `extract_addon/2` in archive
+  order, one member at a time: `{:dir, relative_path, mode}` and
+  `{:file, relative_path, content}`, `content` a sub-binary of `tar`. Other
+  member types (links, devices) are not restored, as no restore of a
+  Vagus backup has restored them. Paths are normalised, without empty or
+  `.` segments. `{:error, {:unsafe_path, path}}` for a member that escapes
+  the app's dir.
+  """
+  @spec fold_data(binary(), acc, (data_item(), acc -> {:cont, acc} | {:halt, acc})) ::
+          {:ok, acc} | {:error, term()}
+        when acc: term()
+  def fold_data(tar, acc, fun) do
+    tar
+    |> Vagus.Tar.reduce({:ok, acc}, fn entry, {:ok, acc} ->
+      case data_entry(entry) do
+        :skip -> {:cont, {:ok, acc}}
+        {:error, _reason} = error -> {:halt, error}
+        item -> with {tag, acc} <- fun.(item, acc), do: {tag, {:ok, acc}}
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      error -> error
+    end
+  end
+
+  # A hostile backup must not write outside the app's dir when a restore
+  # materializes these as root (zip-slip).
+  defp data_entry(%{type: type, name: name} = entry) do
+    case classify(name) do
+      {:unsafe, path} -> {:error, {:unsafe_path, path}}
+      {:data, segments} when type in [:regular, :directory] -> data_item(type, segments, entry)
+      _other -> :skip
+    end
+  end
+
+  defp data_item(type, segments, entry) do
+    cond do
+      # The staging dir itself, which becomes the app's data dir. Its mode
+      # is the restore's to set, not the archive's.
+      segments == [] and type == :directory -> :skip
+      segments == [] -> {:error, {:not_a_directory, "data"}}
+      type == :directory -> {:dir, Enum.join(segments, "/"), entry.mode}
+      true -> {:file, Enum.join(segments, "/"), entry.content}
+    end
+  end
+
+  # The one reading of an inner tar's member names. Empty and `.` segments
+  # are dropped, as the write-out's join drops them, so what is matched is
+  # where a member lands, however it is spelled. A `..` anywhere refuses the
+  # tar; an absolute name is outside the app, as `:erl_tar` left it.
+  defp classify(name) do
+    case segments(name) do
+      :absolute -> :outside
+      {:unsafe, path} -> {:unsafe, path}
+      {:ok, ["addon.json"]} -> :addon_json
+      {:ok, ["data" | rest]} -> {:data, rest}
+      {:ok, _other} -> :outside
+    end
+  end
+
+  defp segments("/" <> _absolute), do: :absolute
+
+  defp segments(name) do
+    segments = name |> String.split("/") |> Enum.reject(&(&1 in ["", "."]))
+    if ".." in segments, do: {:unsafe, Enum.join(segments, "/")}, else: {:ok, segments}
   end
 
   ## backup.json
@@ -311,7 +425,8 @@ defmodule Vagus.Backup do
   defp inner_meta(%{inner: path, slug: slug}) do
     with {:ok, %File.Stat{size: size}} <- File.stat(path),
          {:ok, [{_name, json}]} <- extract_addon_json(path),
-         {:ok, %{"version" => version, "system" => %{"name" => name}}} <- Jason.decode(json) do
+         {:ok, %{"version" => version, "system" => %{"name" => name}}} <-
+           decode_json(json, "addon.json") do
       # An MB float, not bytes — upstream's `Backup.size` unit (audit C5).
       # Raw division, no rounding: upstream's is `st_size / 1024 / 1024`.
       {:ok, %{"slug" => slug, "name" => name, "version" => version, "size" => size / 1_048_576}}
@@ -589,10 +704,10 @@ defmodule Vagus.Backup do
   defp guard_outer_size(tar) when byte_size(tar) > @max_outer, do: {:error, :too_large}
   defp guard_outer_size(_tar), do: :ok
 
-  # The outer tar is plain (uncompressed); inner add-on tars are gunzipped via
-  # the capped `Vagus.Targz` path instead. :memory never writes members to
-  # disk, every caller bounds `bin` first (`guard_outer_size/1` or the capped
-  # gunzip), and the heap ceiling covers long-name header amplification.
+  # The outer tar only: it has a member per app, so `:erl_tar`'s per-member
+  # cost does not matter there; inner tars are walked by `Vagus.Tar`.
+  # :memory never writes members to disk, `guard_outer_size/1` bounds `bin`
+  # first, and the heap ceiling covers long-name header amplification.
   defp untar_plain(bin), do: Vagus.Targz.untar(bin)
 
   ## file-API helpers (read_file/extract_addon_file)
@@ -642,7 +757,7 @@ defmodule Vagus.Backup do
   # contributes no content in memory mode, so it could stand in as the
   # "small" entry.
   defp find_table_entry(entries, wanted) do
-    case Enum.filter(entries, fn {name, _type, _size} -> strip_dot(name) == wanted end) do
+    case Enum.filter(entries, fn {name, _type, _size} -> segments(name) == {:ok, [wanted]} end) do
       [{name, :regular, size}] -> {:ok, {name, size}}
       [] -> :error
       [{_name, _type, _size}] -> {:error, {:not_a_regular_file, wanted}}
@@ -666,15 +781,15 @@ defmodule Vagus.Backup do
              {:files, [String.to_charlist(stored_name)]}
            ]) do
         {:ok, [{_name, content}]} -> {:ok, content}
-        {:ok, _other} -> {:error, {:missing_member, strip_dot(stored_name)}}
+        {:ok, _other} -> {:error, {:missing_member, Path.basename(stored_name)}}
         {:error, reason} -> {:error, {:untar, reason}}
       end
     end)
   end
 
-  # Members may be stored `./name` or `name`; match on the `./`-stripped form.
+  # Members may be stored `./name`, `name` or any other spelling of it.
   defp member(entries, name) do
-    case Enum.find(entries, fn {n, _} -> strip_dot(n) == name end) do
+    case Enum.find(entries, fn {n, _} -> segments(n) == {:ok, [name]} end) do
       {_n, content} -> {:ok, content}
       nil -> :error
     end
@@ -686,8 +801,6 @@ defmodule Vagus.Backup do
       :error -> {:error, {:missing_member, name}}
     end
   end
-
-  defp strip_dot(name), do: String.replace_prefix(name, "./", "")
 
   defp iso8601_now, do: DateTime.utc_now() |> DateTime.to_iso8601()
 end

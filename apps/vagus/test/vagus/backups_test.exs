@@ -15,6 +15,9 @@ defmodule Vagus.BackupsTest do
 
   alias Vagus.Addon.{Backend, Config}
   alias Vagus.Backups
+  alias Vagus.TestSupport.TarBomb
+
+  import Bitwise, only: [<<<: 2]
 
   @backend Backend.Fake
 
@@ -117,7 +120,10 @@ defmodule Vagus.BackupsTest do
       assert File.ls!(Backups.staging_root(backup_dir)) == []
 
       {:ok, tar} = File.read(path)
-      {:ok, %{addon: addon, data: files}} = Vagus.Backup.extract_addon(tar, slug)
+
+      {:ok, %{addon: addon, data: files}} =
+        Vagus.TestSupport.BackupData.expand(Vagus.Backup.extract_addon(tar, slug))
+
       assert addon["state"] == "started"
       assert Map.new(files)["state.txt"] == "hello"
     end
@@ -721,6 +727,66 @@ defmodule Vagus.BackupsTest do
       assert @backend.calls() == []
       assert File.read!(Path.join(data_dir(dr, slug), "keep.txt")) == "original"
     end
+
+    for {label, free, message} <- [
+          {"bytes", %{bytes: 64 * 1024 * 1024, inodes: 1_000_000},
+           "Not enough free space to restore: needs 65 MiB, 64 MiB available"},
+          {"inodes", %{bytes: 1 <<< 40, inodes: 1_025},
+           "Not enough free space to restore: needs 1027 files, 1025 available"}
+        ] do
+      test "data that does not fit the free #{label} fails in pre-flight", %{
+        data_root: dr,
+        server: server
+      } do
+        slug = "core_full"
+        install(slug, dr)
+        File.write!(Path.join(data_dir(dr, slug), "f.txt"), "since")
+        members = [{~c"./addon.json", "{}"}, {~c"./data/a", "1"}, {~c"./data/b", ""}]
+        backup_slug = backup_with_inner(slug, members, server)
+        :ok = @backend.reset_calls()
+        test = self()
+
+        free_space = fn path ->
+          send(test, {:measured, path})
+          {:ok, unquote(Macro.escape(free))}
+        end
+
+        assert {:error, unquote(message)} =
+                 Backups.restore_partial(backup_slug, [slug],
+                   server: server,
+                   data_root: dr,
+                   backend: @backend,
+                   free_space: free_space
+                 )
+
+        assert_received {:measured, measured}
+        assert measured == Path.join([dr, "addons", "data"])
+        assert @backend.calls() == []
+        assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "since"
+        assert restore_leftovers(dr) == []
+      end
+    end
+
+    test "free space that cannot be read fails the restore; unlimited inodes do not", %{
+      data_root: dr,
+      server: server
+    } do
+      slug = "core_df"
+      install(slug, dr, :stopped)
+      backup_slug = backup_with_inner(slug, [{~c"./addon.json", "{}"}], server)
+
+      restore =
+        &Backups.restore_partial(backup_slug, [slug],
+          server: server,
+          data_root: dr,
+          free_space: &1
+        )
+
+      assert {:error, "Could not read the free space to restore into; see the log"} =
+               restore.(fn _path -> {:error, :timeout} end)
+
+      assert :ok = restore.(fn _path -> {:ok, %{bytes: 1 <<< 40, inodes: :unlimited}} end)
+    end
   end
 
   # As an uploaded backup may carry it: `addon_json` verbatim beside staged data.
@@ -787,10 +853,13 @@ defmodule Vagus.BackupsTest do
       end
     end
 
-    for {label, members} <- [
-          {"an inner tar without addon.json", [{~c"./data/f.txt", "from the backup"}]},
+    for {label, members, message} <- [
+          {"an inner tar without addon.json", [{~c"./data/f.txt", "from the backup"}],
+           "Addon core_malformed's backup is malformed"},
           {"a data member escaping the app dir",
-           [{~c"./addon.json", "{}"}, {~c"./data/../../escape.txt", "out"}]}
+           [{~c"./addon.json", "{}"}, {~c"./data/../../escape.txt", "out"}],
+           "Addon core_malformed's backup has a path outside its data directory: " <>
+             "data/../../escape.txt"}
         ] do
       test "#{label} fails in pre-flight, nothing staged or touched", %{
         data_root: dr,
@@ -802,7 +871,7 @@ defmodule Vagus.BackupsTest do
         backup_slug = backup_with_inner(slug, unquote(Macro.escape(members)), server)
         :ok = @backend.reset_calls()
 
-        assert {:error, "Addon core_malformed's backup is malformed"} =
+        assert {:error, unquote(message)} =
                  Backups.restore_partial(backup_slug, [slug],
                    server: server,
                    data_root: dr,
@@ -815,7 +884,21 @@ defmodule Vagus.BackupsTest do
       end
     end
 
-    test "an inner tar past the restore heap bound says so, not malformed", %{
+    test "a tar feature restore cannot honour is named, not called malformed", %{
+      data_root: dr,
+      server: server
+    } do
+      slug = "core_sparse"
+      install(slug, dr)
+      tar = TarBomb.member("./addon.json", "0", "{}") <> TarBomb.member("./data/s", "S", "")
+      backup_slug = backup_with_gz(slug, :zlib.gzip(tar <> TarBomb.trailer()), server)
+
+      assert {:error,
+              "Addon core_sparse's backup uses a tar feature restore does not support (sparse)"} =
+               Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
+    end
+
+    test "a forged long-name header is refused as malformed, before it is read", %{
       data_root: dr,
       server: server
     } do
@@ -826,15 +909,12 @@ defmodule Vagus.BackupsTest do
       backup_slug = backup_with_gz(slug, bomb, server)
       :ok = @backend.reset_calls()
 
-      capture_log(fn ->
-        assert {:error,
-                "Addon core_heavy's backup has too many files to restore within the memory limit"} =
-                 Backups.restore_partial(backup_slug, [slug],
-                   server: server,
-                   data_root: dr,
-                   backend: @backend
-                 )
-      end)
+      assert {:error, "Addon core_heavy's backup is malformed"} =
+               Backups.restore_partial(backup_slug, [slug],
+                 server: server,
+                 data_root: dr,
+                 backend: @backend
+               )
 
       assert @backend.calls() == []
       assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "since"
@@ -851,6 +931,187 @@ defmodule Vagus.BackupsTest do
       assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
       assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "from the backup"
       assert restore_leftovers(dr) == []
+    end
+  end
+
+  # The pre-flight estimate against what staging really writes: it may only
+  # overestimate.
+  # The index holds every backup's `backup.json` for as long as it runs.
+  test "an index entry's strings are its own, not slices of what was read", %{
+    backup_dir: bd,
+    data_root: dr
+  } do
+    long = String.duplicate("n", 100)
+    backup_json = Jason.encode!(%{"slug" => "refs0001", "name" => long, "type" => "partial"})
+
+    :ok =
+      :erl_tar.create(String.to_charlist(Path.join(bd, "refs.tar")), [
+        {~c"./backup.json", backup_json}
+      ])
+
+    scanned = :"backups_scan_#{System.unique_integer([:positive])}"
+    {:ok, _pid} = Backups.start_link(name: scanned, dir: bd, data_root: dr)
+
+    {:ok, %{backup: %{"name" => name}}} = Backups.get("refs0001", scanned)
+    assert name == long
+    assert :binary.referenced_byte_size(name) == byte_size(long)
+  end
+
+  describe "restore_partial/3 space estimate" do
+    defmodule CountingApp do
+      @moduledoc false
+      def restore(_slug, staging_dir, _options, _start?, opts) do
+        entries = Path.wildcard(Path.join(staging_dir, "**"), match_dot: true)
+        send(opts[:test_pid], {:staged, entries})
+        :ok
+      end
+    end
+
+    # A file-only archive: staging makes every parent, none of them listed.
+    test "counts the parents a file-only archive never lists", %{data_root: dr, server: server} do
+      slug = "core_deep"
+      install(slug, dr, :stopped)
+      deep = fn i -> "d#{i}/" <> Enum.join(List.duplicate("d", 19), "/") end
+
+      tar =
+        Enum.reduce(1..64, TarBomb.member("./addon.json", "0", "{}"), fn i, acc ->
+          acc <> TarBomb.member("./data/#{deep.(i)}/f", "0", "")
+        end) <> TarBomb.trailer()
+
+      gz = :zlib.gzip(tar)
+      assert needs(slug, gz).inodes == 1 + 64 * 21
+      backup_slug = backup_with_gz(slug, gz, server)
+      free = %{bytes: 1 <<< 40, inodes: 1024 + 1 + 64 * 21 - 1}
+
+      assert {:error, "Not enough free space to restore: needs 2369 files, 2368 available"} =
+               Backups.restore_partial(backup_slug, [slug],
+                 server: server,
+                 data_root: dr,
+                 free_space: fn _path -> {:ok, free} end
+               )
+    end
+
+    test "never counts fewer files than staging writes, in any member order", %{
+      data_root: dr,
+      server: server
+    } do
+      slug = "core_tree"
+      install(slug, dr, :stopped)
+      :rand.seed(:exsss, {194, 2, 3})
+
+      for _round <- 1..40 do
+        members = random_tree()
+
+        tar =
+          Enum.join([TarBomb.member("./addon.json", "0", "{}") | members]) <> TarBomb.trailer()
+
+        gz = :zlib.gzip(tar)
+        %{inodes: inodes, bytes: bytes} = needs(slug, gz)
+        backup_slug = backup_with_gz(slug, gz, server)
+
+        assert :ok =
+                 Backups.restore_partial(backup_slug, [slug],
+                   server: server,
+                   data_root: dr,
+                   app: CountingApp,
+                   test_pid: self()
+                 )
+
+        assert_received {:staged, staged}
+        assert inodes >= length(staged), "#{inodes} < #{length(staged)} for #{inspect(members)}"
+        assert bytes >= length(staged) * 4096
+      end
+    end
+
+    # Directories a few deep over three names a level, so paths share
+    # prefixes; listed directories arrive before, between or after their
+    # files, and some never.
+    defp random_tree do
+      dirs =
+        for _ <- 1..:rand.uniform(12) do
+          for _ <- 1..:rand.uniform(5), do: "d#{:rand.uniform(3)}"
+        end
+
+      files = for {dir, i} <- Enum.with_index(dirs), do: {:file, dir ++ ["f#{i}"]}
+
+      listed =
+        for dir <- dirs,
+            :rand.uniform(2) == 1,
+            do: {:dir, Enum.take(dir, :rand.uniform(length(dir)))}
+
+      Enum.shuffle(files ++ listed)
+      |> Enum.map(fn
+        {:file, path} -> TarBomb.member("./data/" <> Enum.join(path, "/"), "0", "x")
+        {:dir, path} -> TarBomb.header("./data/" <> Enum.join(path, "/") <> "/", 0, "5", 0o755)
+      end)
+    end
+
+    defp needs(slug, gz) do
+      outer = Path.join(System.tmp_dir!(), "vagus-needs-#{System.unique_integer([:positive])}")
+
+      :ok =
+        :erl_tar.create(String.to_charlist(outer), [{String.to_charlist("./#{slug}.tar.gz"), gz}])
+
+      {:ok, %{needs: needs}} = Vagus.Backup.extract_addon_file(outer, slug)
+      File.rm!(outer)
+      needs
+    end
+  end
+
+  # Staging reads each app's tar again; it must be the one pre-flight checked.
+  describe "restore_partial/3 when the backup changes after pre-flight" do
+    # An app's `addon.json` holds its options, passwords among them; the log
+    # of a changed backup must not.
+    for {label, change, addon_json} <- [
+          {"rewritten with other data", :rewrite, "{}"},
+          {"rewritten with a malformed addon.json", :rewrite,
+           ~s({"user":{"options":{"password":"hunter2-secret"}})},
+          {"deleted", :delete, "{}"}
+        ] do
+      test "#{label}: the app stops with nothing staged or touched", %{
+        data_root: dr,
+        server: server
+      } do
+        slug = "core_swapped"
+        install(slug, dr)
+        File.write!(Path.join(data_dir(dr, slug), "f.txt"), "since")
+        backup_slug = backup_with_addon_json(slug, "{}", server)
+        {:ok, %{path: path}} = Backups.get(backup_slug, server)
+
+        other =
+          backup_with_inner(
+            slug,
+            [{~c"./addon.json", unquote(addon_json)}, {~c"./data/g", "x"}],
+            server
+          )
+
+        {:ok, %{path: other_path}} = Backups.get(other, server)
+        :ok = @backend.reset_calls()
+
+        change = fn ^slug ->
+          case unquote(change) do
+            :rewrite -> File.cp!(other_path, path)
+            :delete -> File.rm!(path)
+          end
+        end
+
+        log =
+          capture_log(fn ->
+            assert {:error, {:restore, ^slug, :backup_changed}} =
+                     Backups.restore_partial(backup_slug, [slug],
+                       server: server,
+                       data_root: dr,
+                       backend: @backend,
+                       before_reread: change
+                     )
+          end)
+
+        assert log =~ "changed after it was checked"
+        refute log =~ "hunter2"
+        assert @backend.calls() == []
+        assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "since"
+        assert restore_leftovers(dr) == []
+      end
     end
   end
 
@@ -892,6 +1153,83 @@ defmodule Vagus.BackupsTest do
   # plus a REQUIRED `repository` (`apps/validate.py`). These tests pin the
   # exact fields those checks read.
   describe "upstream restore contract (audit C2/C3/C5)" do
+    # Upstream backs up whatever names an app wrote; Python stores one that
+    # is not UTF-8 as its bytes, and a restore writes it back as those bytes.
+    test "a file name that is not UTF-8 restores as its bytes", %{data_root: dr, server: server} do
+      slug = "core_latin1"
+      install(slug, dr, :stopped)
+      name = <<"caf", 0xE9>>
+
+      tar =
+        TarBomb.member("./addon.json", "0", "{}") <>
+          TarBomb.member("./data/" <> name, "0", "latin-1") <> TarBomb.trailer()
+
+      backup_slug = backup_with_gz(slug, :zlib.gzip(tar), server)
+
+      assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
+      assert File.read!(Path.join(data_dir(dr, slug), name)) == "latin-1"
+    end
+
+    # The data dir's mode is the restore's, never the archive's, whatever
+    # spelling of the root a member uses.
+    for root <- ["./data/./", "./data//./", "./data/./.", "./data///", "./data/.//"] do
+      test "a #{root} member does not set the data dir's mode", %{data_root: dr, server: server} do
+        slug = "core_rootmode"
+        install(slug, dr, :stopped)
+
+        tar =
+          TarBomb.member("./addon.json", "0", "{}") <>
+            TarBomb.header(unquote(root), 0, "5", 0o777) <>
+            TarBomb.header("./data/sub/", 0, "5", 0o750) <> TarBomb.trailer()
+
+        backup_slug = backup_with_gz(slug, :zlib.gzip(tar), server)
+
+        assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
+        mode = &Bitwise.band(File.stat!(&1).mode, 0o777)
+        assert mode.(data_dir(dr, slug)) == 0o700
+        assert mode.(Path.join(data_dir(dr, slug), "sub")) == 0o750
+      end
+    end
+
+    # However a writer spells them, both are read: a restore must never
+    # replace an app's data without a file its backup held.
+    test "members stored as ././addon.json and ././data/f restore", %{
+      data_root: dr,
+      server: server
+    } do
+      slug = "core_dotdot"
+      install(slug, dr, :stopped)
+
+      # Without `addon.json` the restore is refused as malformed.
+      tar =
+        TarBomb.member("././addon.json", "0", "{}") <>
+          TarBomb.member("././data/f", "0", "kept") <> TarBomb.trailer()
+
+      backup_slug = backup_with_gz(slug, :zlib.gzip(tar), server)
+
+      assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
+      assert File.read!(Path.join(data_dir(dr, slug), "f")) == "kept"
+    end
+
+    # Upstream writes app tars with Python's `tarfile`, pax by default.
+    test "an app tar written by Python's tarfile restores", %{data_root: dr, server: server} do
+      slug = "core_python"
+      install(slug, dr, :stopped)
+      tar = File.read!(Path.expand("../fixtures/tar/python_pax.tar", __DIR__))
+      backup_slug = backup_with_gz(slug, :zlib.gzip(tar), server)
+
+      assert :ok = Backups.restore_partial(backup_slug, [slug], server: server, data_root: dr)
+      dd = data_dir(dr, slug)
+      assert File.read!(Path.join(dd, "ünïcödé-日本語.txt")) == "ü"
+      assert File.read!(Path.join(dd, String.duplicate("l", 120) <> ".txt")) == "long one"
+      assert File.read!(Path.join(dd, "empty")) == ""
+
+      assert Bitwise.band(File.stat!(Path.join(dd, String.duplicate("p", 90))).mode, 0o777) ==
+               0o750
+
+      refute File.exists?(Path.join(dd, "link"))
+    end
+
     test "backup.json: version-shaped supervisor_version, extra round-trip, MB sizes", %{
       data_root: dr,
       server: server

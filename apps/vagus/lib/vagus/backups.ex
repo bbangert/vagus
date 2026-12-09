@@ -25,6 +25,7 @@ defmodule Vagus.Backups do
   alias Vagus.Addon.Config
   alias Vagus.API.StaticData
   alias Vagus.App
+  alias Vagus.Backend.Host.DiskUsage
 
   @default_data_root "/data"
 
@@ -205,10 +206,13 @@ defmodule Vagus.Backups do
   @doc """
   Restores `addon_slugs` from `backup_slug` (`"ALL"` is never accepted,
   §A4). Every slug is checked before any app is touched: installed, and
-  present and parseable in the tar. Each app's data is then staged beside its
-  data dir and handed to its own `restore` operation (`Vagus.App.restore/5`).
-  The first failure aborts the rest as `{:error, {:restore, slug, reason}}`,
-  a busy app's `reason` being `:busy`.
+  present and parseable in the tar, and that all of their data fits on the
+  data filesystem (`opts[:free_space]`, a `path -> {:ok, %{bytes, inodes}}`
+  function, stands in for `df` in tests). Each app's data is then read
+  again, staged beside its data dir and handed to its own `restore`
+  operation (`Vagus.App.restore/5`). The first failure aborts the rest as
+  `{:error, {:restore, slug, reason}}`, a busy app's `reason` being `:busy`
+  and one whose inner tar changed since it was checked `:backup_changed`.
   """
   @spec restore_partial(String.t(), [String.t()], keyword()) :: :ok | {:error, term()}
   # path is internal/config-derived, not request input
@@ -222,8 +226,9 @@ defmodule Vagus.Backups do
         # File-based extraction (audit C6): only each requested add-on's own
         # inner tar is ever loaded, so restoring one add-on out of a
         # multi-GB backup no longer reads the whole tar into memory.
-        with {:ok, prepared} <- preflight_restore(path, addon_slugs) do
-          restore_apps(prepared, data_root, opts)
+        with {:ok, prepared} <- preflight_restore(path, addon_slugs),
+             :ok <- check_space(prepared, data_root, opts) do
+          restore_apps(path, prepared, data_root, opts)
         end
 
       :error ->
@@ -373,7 +378,9 @@ defmodule Vagus.Backups do
 
   # Validates every requested slug — charset, installed, present + parseable
   # in the backup — before returning; nothing has been stopped or written
-  # yet at this point, whichever slug (if any) fails.
+  # yet at this point, whichever slug (if any) fails. Each app's inflated tar
+  # (up to 256 MiB) is dropped once checked, so this holds one at a time,
+  # not every requested app's at once; staging reads it again.
   defp preflight_restore(path, addon_slugs) do
     addon_slugs
     |> Enum.reduce_while({:ok, []}, fn slug, {:ok, acc} ->
@@ -391,10 +398,10 @@ defmodule Vagus.Backups do
   defp preflight_addon(path, slug) do
     with :ok <- validate_slug(slug),
          :ok <- installed(slug),
-         {:ok, %{addon: addon, data: data, dirs: dirs}} <-
+         {:ok, %{addon: addon, needs: needs, digest: digest}} <-
            Vagus.Backup.extract_addon_file(path, slug),
          {:ok, options, start?} <- addon_fields(addon) do
-      {:ok, {slug, options, start?, {dirs, data}}}
+      {:ok, {slug, options, start?, needs, digest}}
     else
       {:error, {:invalid_slug, _}} ->
         {:error, "Addon #{slug} not in backup"}
@@ -409,15 +416,33 @@ defmodule Vagus.Backups do
         {:error, "Addon #{slug}'s backup data exceeds the restore size cap"}
 
       {:error, {:tar_read_failed, :killed}} ->
-        {:error, "Addon #{slug}'s backup has too many files to restore within the memory limit"}
+        {:error, "Addon #{slug}'s backup could not be read within the memory limit"}
 
       {:error, {:tar_read_failed, :timeout}} ->
         {:error, "Addon #{slug}'s backup took too long to read"}
+
+      {:error, {:unsafe_path, path}} ->
+        {:error,
+         "Addon #{slug}'s backup has a path outside its data directory: #{printable(path)}"}
+
+      {:error, {:tar, reason}} when reason in [:sparse, :global_header] ->
+        {:error, "Addon #{slug}'s backup uses a tar feature restore does not support (#{reason})"}
+
+      {:error, {:tar, {:unsupported_type, type}}} ->
+        {:error,
+         "Addon #{slug}'s backup holds a tar member type restore does not support " <>
+           "(#{printable(type)})"}
 
       # Anything else the extraction refuses is a crafted or broken tar.
       {:error, _reason} ->
         {:error, "Addon #{slug}'s backup is malformed"}
     end
+  end
+
+  # Tar names and typeflags are the archive's bytes, any of them; the
+  # message goes out as JSON and into the job record, which take UTF-8 only.
+  defp printable(bytes) do
+    if String.printable?(bytes), do: bytes, else: inspect(bytes, binaries: :as_strings)
   end
 
   # An uploaded backup's `addon.json` is any JSON the uploader wrote; read
@@ -447,11 +472,78 @@ defmodule Vagus.Backups do
       else: {:error, {:invalid_slug, slug}}
   end
 
+  # Staging shares the filesystem with every app's live data, and an app's
+  # old data is freed only once its swap lands, so every app's must fit at
+  # once and leave the running apps room to write. A tar's size does not
+  # bound this: 250 MiB of empty files is half a million inodes.
+  @space_headroom_bytes 64 * 1024 * 1024
+  @space_headroom_inodes 1024
+
+  defp check_space(prepared, data_root, opts) do
+    needs =
+      Enum.reduce(
+        prepared,
+        %{bytes: @space_headroom_bytes, inodes: @space_headroom_inodes},
+        fn {_slug, _options, _start?, n, _digest}, acc ->
+          %{bytes: acc.bytes + n.bytes, inodes: acc.inodes + n.inodes}
+        end
+      )
+
+    free_space = Keyword.get(opts, :free_space, &free_space/1)
+
+    case free_space.(existing_dir(Path.join([data_root, "addons", "data"]))) do
+      {:ok, %{bytes: free}} when free < needs.bytes ->
+        {:error,
+         "Not enough free space to restore: needs #{mib(needs.bytes)} MiB, " <>
+           "#{mib(free)} MiB available"}
+
+      {:ok, %{inodes: free}} when is_integer(free) and free < needs.inodes ->
+        {:error,
+         "Not enough free space to restore: needs #{needs.inodes} files, " <>
+           "#{free} available"}
+
+      {:ok, _free} ->
+        :ok
+
+      {:error, _reason} ->
+        {:error, "Could not read the free space to restore into; see the log"}
+    end
+  end
+
+  defp mib(bytes), do: div(bytes + 1_048_575, 1_048_576)
+
+  # `df` of a missing path fails, and pre-flight writes nothing, so the
+  # data dir is measured through its nearest existing ancestor.
+  # path is internal/config-derived, not request input
+  # sobelow_skip ["Traversal.FileModule"]
+  defp existing_dir(path) do
+    if File.dir?(path) or Path.dirname(path) == path,
+      do: path,
+      else: existing_dir(Path.dirname(path))
+  end
+
+  # A `df` that failed reads as an empty disk in `DiskUsage`; that is not
+  # a measurement, so it is an error here.
+  defp free_space(path) do
+    with {:ok, {total, bytes}} when total > 0 <- DiskUsage.read_bytes(path),
+         {:ok, inodes} <- DiskUsage.read_free_inodes(path) do
+      {:ok, %{bytes: bytes, inodes: inodes}}
+    else
+      {:ok, {0, _free}} -> log_free_space_error(path, :df_failed)
+      {:error, reason} -> log_free_space_error(path, reason)
+    end
+  end
+
+  defp log_free_space_error(path, reason) do
+    Logger.warning("Vagus.Backups: free space of #{path} unreadable: #{inspect(reason)}")
+    {:error, reason}
+  end
+
   ## Internals — restore_partial: apply
 
-  defp restore_apps(prepared, data_root, opts) do
-    Enum.reduce_while(prepared, :ok, fn {slug, options, start?, files}, :ok ->
-      case restore_app(slug, {options, start?}, files, data_root, opts) do
+  defp restore_apps(path, prepared, data_root, opts) do
+    Enum.reduce_while(prepared, :ok, fn {slug, options, start?, _needs, digest}, :ok ->
+      case restore_app(slug, {options, start?}, {path, digest}, data_root, opts) do
         :ok -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, {:restore, slug, reason}}}
       end
@@ -466,13 +558,14 @@ defmodule Vagus.Backups do
   # stands in for `Vagus.App` in tests.
   # path is internal/config-derived, not request input
   # sobelow_skip ["Traversal.FileModule"]
-  defp restore_app(slug, {options, start?}, files, data_root, opts) do
+  defp restore_app(slug, {options, start?}, source, data_root, opts) do
     data_dir = Path.join([data_root, "addons", "data", slug])
     app = Keyword.get(opts, :app, App)
 
-    with {:ok, staging_dir} <- restore_dir(data_dir, 3) do
+    with {:ok, tar} <- reread(source, slug, opts),
+         {:ok, staging_dir} <- restore_dir(data_dir, 3) do
       try do
-        case materialize(staging_dir, files) do
+        case materialize(staging_dir, tar) do
           :ok -> app.restore(slug, staging_dir, options, start?, opts)
           {:error, reason} -> {:error, {:staging, reason}}
         end
@@ -480,6 +573,28 @@ defmodule Vagus.Backups do
         File.rm_rf(staging_dir)
       end
     end
+  end
+
+  # The pre-flight checked what it read then, so the same inner tar is
+  # required now: one swapped or rewritten since would be staged unchecked
+  # against the space it needs. The read checks it end to end again all the
+  # same. `opts[:before_reread]` lets a test change the file in between.
+  defp reread({path, digest}, slug, opts) do
+    Keyword.get(opts, :before_reread, fn _slug -> :ok end).(slug)
+
+    case Vagus.Backup.extract_addon_file(path, slug) do
+      {:ok, %{tar: tar, digest: ^digest}} -> {:ok, tar}
+      {:ok, _other} -> changed(slug, path, :other_digest)
+      {:error, reason} -> changed(slug, path, reason)
+    end
+  end
+
+  defp changed(slug, path, reason) do
+    Logger.warning(
+      "Vagus.Backups: #{slug} in #{path} changed after it was checked: #{inspect(reason)}"
+    )
+
+    {:error, :backup_changed}
   end
 
   # `mkdir`, not `mkdir_p`: the counter restarts at every boot, and one left
@@ -498,43 +613,54 @@ defmodule Vagus.Backups do
     end
   end
 
-  # `Vagus.Backup.extract_addon/2` already zip-slip-guards these relative
-  # paths, so materializing them under `dir` is safe. Non-bang `File` calls,
-  # so a disk-full or permission failure is an error rather than a 500.
-  # Directories first, so an empty one comes back too, with its permission
+  # `Vagus.Backup.fold_data/3` zip-slip-guards these relative paths, so
+  # materializing them under `dir` is safe. It hands over one member at a
+  # time, each written before the next is read, so this holds the tar and no
+  # more however many files it has. Non-bang `File` calls, so a disk-full or
+  # permission failure is an error rather than a 500. Directories first, in
+  # a pass of their own, so an empty one comes back too, with its permission
   # bits. Owners are not kept: all of it is root's. An app that drops to a
   # user of its own re-owns its tree at start (the Postgres entrypoint
   # chowns its PGDATA as root before dropping to uid 999).
   # path is internal/config-derived, not request input
   # sobelow_skip ["Traversal.FileModule"]
-  defp materialize(dir, {dirs, files}) do
-    with :ok <- make_dirs(dir, dirs) do
-      Enum.reduce_while(files, :ok, fn {rel, content}, :ok ->
-        path = Path.join(dir, rel)
-
-        with :ok <- File.mkdir_p(Path.dirname(path)),
-             :ok <- File.write(path, content) do
-          {:cont, :ok}
-        else
-          {:error, _reason} = error -> {:halt, error}
-        end
-      end)
+  defp materialize(dir, tar) do
+    with {:ok, :ok} <- Vagus.Backup.fold_data(tar, :ok, &make_dir(dir, &1, &2)),
+         {:ok, :ok} <- Vagus.Backup.fold_data(tar, :ok, &write_file(dir, &1, &2)) do
+      :ok
+    else
+      {:ok, {:error, _reason} = error} -> error
+      {:error, _reason} = error -> error
     end
   end
 
   # sobelow_skip ["Traversal.FileModule"]
-  defp make_dirs(dir, dirs) do
-    Enum.reduce_while(dirs, :ok, fn {rel, mode}, :ok ->
-      path = Path.join(dir, rel)
+  defp make_dir(dir, {:dir, rel, mode}, :ok) do
+    path = Path.join(dir, rel)
 
-      with :ok <- File.mkdir_p(path),
-           :ok <- File.chmod(path, Bitwise.band(mode, 0o777)) do
-        {:cont, :ok}
-      else
-        {:error, _reason} = error -> {:halt, error}
-      end
-    end)
+    with :ok <- File.mkdir_p(path),
+         :ok <- File.chmod(path, Bitwise.band(mode, 0o777)) do
+      {:cont, :ok}
+    else
+      {:error, _reason} = error -> {:halt, error}
+    end
   end
+
+  defp make_dir(_dir, {:file, _rel, _content}, :ok), do: {:cont, :ok}
+
+  # sobelow_skip ["Traversal.FileModule"]
+  defp write_file(dir, {:file, rel, content}, :ok) do
+    path = Path.join(dir, rel)
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(path, content) do
+      {:cont, :ok}
+    else
+      {:error, _reason} = error -> {:halt, error}
+    end
+  end
+
+  defp write_file(_dir, {:dir, _rel, _mode}, :ok), do: {:cont, :ok}
 
   defp iso8601_now, do: DateTime.utc_now() |> DateTime.to_iso8601()
 

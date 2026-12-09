@@ -10,6 +10,8 @@ defmodule Vagus.Targz do
   tar in memory.
   """
 
+  require Logger
+
   # Heap ceiling for the tar-reading child processes (`bounded/3`), in WORDS
   # — 32M words ≈ 256MB on a 64-bit VM, matching `@max_inner_uncompressed`
   # (the largest member any read path legitimately materialises).
@@ -91,7 +93,10 @@ defmodule Vagus.Targz do
   # bytes per payload byte; measured 35-50x the tar's size), so even a tar
   # already under the size cap can need gigabytes. Every `:erl_tar` read of
   # input that is not trusted goes through here.
-  @doc "Runs `fun` under a heap ceiling and a wall-clock deadline."
+  @doc """
+  Runs `fun` under a heap ceiling and a wall-clock deadline. A raise in
+  `fun` is `{:error, {:tar_read_failed, {:raised, module_or_kind}}}`.
+  """
   @spec bounded((-> result), timeout(), pos_integer()) ::
           result | {:error, {:tar_read_failed, term()}}
         when result: term()
@@ -100,7 +105,7 @@ defmodule Vagus.Targz do
     ref = make_ref()
 
     {pid, monitor} =
-      :erlang.spawn_opt(fn -> send(parent, {ref, fun.()}) end, [
+      :erlang.spawn_opt(fn -> send(parent, {ref, run(fun)}) end, [
         :monitor,
         {:max_heap_size, %{size: heap_words, kill: true, error_logger: true}}
       ])
@@ -136,4 +141,27 @@ defmodule Vagus.Targz do
         {:error, {:tar_read_failed, :timeout}}
     end
   end
+
+  # What a read raises on can be the archive's bytes (a MatchError's term,
+  # a FunctionClauseError's arguments), an app's passwords among them, and
+  # a crashed process's report would log them. Only the exception's name
+  # and the functions it passed through, without their arguments, go out.
+  defp run(fun) do
+    fun.()
+  catch
+    kind, reason ->
+      culprit =
+        if kind == :error,
+          do: Exception.normalize(kind, reason, __STACKTRACE__).__struct__,
+          else: kind
+
+      frames = Enum.map(__STACKTRACE__, &without_args/1)
+      Logger.error("Vagus.Targz: a tar read raised #{inspect(culprit)} at #{inspect(frames)}")
+      {:error, {:tar_read_failed, {:raised, culprit}}}
+  end
+
+  defp without_args({m, f, args, location}) when is_list(args),
+    do: {m, f, length(args), location}
+
+  defp without_args(frame), do: frame
 end

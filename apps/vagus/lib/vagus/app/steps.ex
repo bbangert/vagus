@@ -1195,8 +1195,14 @@ defmodule Vagus.App.Steps do
 
   # The path names a file inside the app's data dir, which the reply must not
   # disclose: a `hassio_role: backup` app can restore onto another app.
+  # `path` is a name on disk, any bytes; the log formatter drops a line that
+  # is not UTF-8.
   defp data_dir_failure(slug, path, reason) do
-    Logger.warning("Vagus.App.Steps: #{slug} data dir: #{path} not removed (#{inspect(reason)})")
+    Logger.warning(
+      "Vagus.App.Steps: #{slug} data dir: #{inspect(path, binaries: :as_strings)} " <>
+        "not removed (#{inspect(reason)})"
+    )
+
     {:error, {:remove_data_dir, reason}}
   end
 

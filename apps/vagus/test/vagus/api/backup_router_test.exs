@@ -21,6 +21,7 @@ defmodule Vagus.API.BackupRouterTest do
   alias Vagus.Addon.Backend.Fake
   alias Vagus.Addon.Config
   alias Vagus.Backups
+  alias Vagus.TestSupport.TarBomb
 
   @opts Vagus.API.Router.init([])
 
@@ -659,30 +660,55 @@ defmodule Vagus.API.BackupRouterTest do
       assert body(conn)["message"] =~ "not in backup"
     end
 
-    for {label, members} <- [
+    for {label, members, message} <- [
           {"a malformed addon.json",
-           [{~c"./addon.json", ~s({"user":"bad"})}, {~c"./data/f.txt", "from the backup"}]},
-          {"an inner tar without addon.json", [{~c"./data/f.txt", "from the backup"}]},
-          {"an unsafe data member", [{~c"./addon.json", "{}"}, {~c"./data/../../x", "out"}]}
+           [{~c"./addon.json", ~s({"user":"bad"})}, {~c"./data/f.txt", "from the backup"}],
+           "Addon core_restore_malformed's backup is malformed"},
+          {"an inner tar without addon.json", [{~c"./data/f.txt", "from the backup"}],
+           "Addon core_restore_malformed's backup is malformed"},
+          {"an unsafe data member", [{~c"./addon.json", "{}"}, {~c"./data/../../x", "out"}],
+           "Addon core_restore_malformed's backup has a path outside its data directory: " <>
+             "data/../../x"},
+          # Member names and types are the archive's bytes; the message must
+          # still be a string JSON can carry.
+          {"an unsafe data member whose name is not UTF-8",
+           {:raw, [{"./addon.json", "0"}, {<<"./data/../caf", 0xE9>>, "0"}]},
+           "Addon core_restore_malformed's backup has a path outside its data directory: " <>
+             ~S("data/../caf\xE9")},
+          {"a member type that is not UTF-8",
+           {:raw, [{"./addon.json", "0"}, {"./data/x", <<0xFF>>}]},
+           "Addon core_restore_malformed's backup holds a tar member type restore " <>
+             ~S[does not support ("\xFF")]}
         ] do
       test "#{label} -> 400 naming the app, its data untouched", %{data_root: dr} do
         install("core_restore_malformed", dr)
-        inner = Path.join(System.tmp_dir!(), "vagus-inner-#{System.unique_integer([:positive])}")
 
-        :ok =
-          :erl_tar.create(String.to_charlist(inner), unquote(Macro.escape(members)), [
-            :compressed
-          ])
+        gz =
+          case unquote(Macro.escape(members)) do
+            {:raw, members} ->
+              members
+              |> Enum.map_join(fn {name, type} -> TarBomb.member(name, type, "{}") end)
+              |> Kernel.<>(TarBomb.trailer())
+              |> :zlib.gzip()
+
+            members ->
+              inner =
+                Path.join(System.tmp_dir!(), "vagus-inner-#{System.unique_integer([:positive])}")
+
+              :ok = :erl_tar.create(String.to_charlist(inner), members, [:compressed])
+              gz = File.read!(inner)
+              File.rm!(inner)
+              gz
+          end
 
         File.write!(
           Path.join(Backups.dir(), "malform1.tar"),
           raw_tar([
             {"./backup.json", Jason.encode!(%{"slug" => "malform1", "name" => "upload"})},
-            {"./core_restore_malformed.tar.gz", File.read!(inner)}
+            {"./core_restore_malformed.tar.gz", gz}
           ])
         )
 
-        File.rm!(inner)
         :ok = Backups.reload()
 
         conn =
@@ -691,7 +717,9 @@ defmodule Vagus.API.BackupRouterTest do
           })
 
         assert conn.status == 400
-        assert body(conn)["message"] == "Addon core_restore_malformed's backup is malformed"
+
+        assert body(conn)["message"] == unquote(message)
+
         data_dir = Path.join([dr, "addons", "data", "core_restore_malformed"])
         assert File.read!(Path.join(data_dir, "f.txt")) == "hello"
       end
