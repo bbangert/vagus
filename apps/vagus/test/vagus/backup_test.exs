@@ -419,6 +419,22 @@ defmodule Vagus.BackupTest do
     end
   end
 
+  # The scan logs why a backup is skipped; the document is not part of that.
+  test "malformed JSON is named, never carried, in the reason" do
+    secret = ~s({"password":"hunter2-secret")
+    outer = build_tar([{~c"./backup.json", secret}], compressed: false)
+    path = Path.join(System.tmp_dir!(), "vagus-json-#{System.unique_integer([:positive])}.tar")
+    File.write!(path, outer)
+    on_exit(fn -> File.rm(path) end)
+
+    assert {:error, {:malformed, "backup.json"}} = Backup.read(outer)
+    assert {:error, {:malformed, "backup.json"}} = Backup.read_file(path)
+
+    inner = TarBomb.member("./addon.json", "0", secret) <> TarBomb.trailer()
+    outer = build_tar([{~c"./x.tar.gz", :zlib.gzip(inner)}], compressed: false)
+    assert {:error, {:malformed, "addon.json"}} = Backup.extract_addon(outer, "x")
+  end
+
   test "extract counts what writing the tree out needs, and reads a pre-POSIX directory" do
     inner =
       TarBomb.member("./addon.json", "0", "{}") <>
@@ -466,7 +482,7 @@ defmodule Vagus.BackupTest do
       worst = (1 + leaves + div(leaves + 507, 508)) * 4096
 
       assert charged >= worst
-      if unquote(measured), do: assert(charged >= unquote(measured))
+      for measured <- List.wrap(unquote(measured)), do: assert(charged >= measured)
     end
   end
 

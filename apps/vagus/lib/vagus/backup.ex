@@ -108,7 +108,7 @@ defmodule Vagus.Backup do
     with :ok <- guard_outer_size(tar),
          {:ok, entries} <- untar_plain(tar),
          {:ok, json} <- fetch_member(entries, "backup.json"),
-         {:ok, backup} <- Jason.decode(json) do
+         {:ok, backup} <- decode_json(json, "backup.json") do
       {:ok, %{backup: backup, members: Enum.map(entries, fn {name, _} -> name end)}}
     end
   end
@@ -124,7 +124,7 @@ defmodule Vagus.Backup do
          {:ok, {name, size}} <- find_table_entry(entries, "backup.json"),
          :ok <- guard_member_size(size, @max_backup_json),
          {:ok, json} <- extract_one(path, name),
-         {:ok, backup} <- Jason.decode(json) do
+         {:ok, backup} <- decode_json(json, "backup.json") do
       {:ok, %{backup: backup, members: Enum.map(entries, fn {n, _type, _size} -> n end)}}
     else
       :error -> {:error, {:missing_member, "backup.json"}}
@@ -182,7 +182,7 @@ defmodule Vagus.Backup do
   defp decode_addon_inner(inner_gz) do
     with {:ok, tar} <- Vagus.Targz.gunzip_capped(inner_gz, @max_inner_uncompressed),
          {:ok, {json, needs}} <- Vagus.Targz.bounded(fn -> check_inner(tar) end),
-         {:ok, addon} <- Jason.decode(json) do
+         {:ok, addon} <- decode_json(json, "addon.json") do
       {:ok, %{addon: addon, tar: tar, needs: needs, digest: :crypto.hash(:sha256, inner_gz)}}
     end
   end
@@ -258,6 +258,15 @@ defmodule Vagus.Backup do
   # the entry covers its leaf. 2 bytes cover the 8-byte index entry of a
   # leaf holding 6 or more. The directory's first block is charged with it.
   defp dir_entry(name), do: div(7 * (8 + div(byte_size(name) + 3, 4) * 4) + 2, 3) + 2
+
+  # A `Jason.DecodeError` carries the document, an app's passwords among
+  # its options, to whatever logs or renders the reason.
+  defp decode_json(json, member) do
+    case Jason.decode(json) do
+      {:ok, _value} = ok -> ok
+      {:error, %Jason.DecodeError{}} -> {:error, {:malformed, member}}
+    end
+  end
 
   defp addon_json(%{type: :regular, name: name, content: content}) do
     if strip_dot(name) == "addon.json", do: content

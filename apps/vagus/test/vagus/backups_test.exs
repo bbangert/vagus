@@ -1039,9 +1039,13 @@ defmodule Vagus.BackupsTest do
 
   # Staging reads each app's tar again; it must be the one pre-flight checked.
   describe "restore_partial/3 when the backup changes after pre-flight" do
-    for {label, change} <- [
-          {"rewritten with other data", :rewrite},
-          {"deleted", :delete}
+    # An app's `addon.json` holds its options, passwords among them; the log
+    # of a changed backup must not.
+    for {label, change, addon_json} <- [
+          {"rewritten with other data", :rewrite, "{}"},
+          {"rewritten with a malformed addon.json", :rewrite,
+           ~s({"user":{"options":{"password":"hunter2-secret"}})},
+          {"deleted", :delete, "{}"}
         ] do
       test "#{label}: the app stops with nothing staged or touched", %{
         data_root: dr,
@@ -1052,7 +1056,14 @@ defmodule Vagus.BackupsTest do
         File.write!(Path.join(data_dir(dr, slug), "f.txt"), "since")
         backup_slug = backup_with_addon_json(slug, "{}", server)
         {:ok, %{path: path}} = Backups.get(backup_slug, server)
-        other = backup_with_inner(slug, [{~c"./addon.json", "{}"}, {~c"./data/g", "x"}], server)
+
+        other =
+          backup_with_inner(
+            slug,
+            [{~c"./addon.json", unquote(addon_json)}, {~c"./data/g", "x"}],
+            server
+          )
+
         {:ok, %{path: other_path}} = Backups.get(other, server)
         :ok = @backend.reset_calls()
 
@@ -1063,14 +1074,19 @@ defmodule Vagus.BackupsTest do
           end
         end
 
-        assert {:error, {:restore, ^slug, :backup_changed}} =
-                 Backups.restore_partial(backup_slug, [slug],
-                   server: server,
-                   data_root: dr,
-                   backend: @backend,
-                   before_reread: change
-                 )
+        log =
+          capture_log(fn ->
+            assert {:error, {:restore, ^slug, :backup_changed}} =
+                     Backups.restore_partial(backup_slug, [slug],
+                       server: server,
+                       data_root: dr,
+                       backend: @backend,
+                       before_reread: change
+                     )
+          end)
 
+        assert log =~ "changed after it was checked"
+        refute log =~ "hunter2"
         assert @backend.calls() == []
         assert File.read!(Path.join(data_dir(dr, slug), "f.txt")) == "since"
         assert restore_leftovers(dr) == []
