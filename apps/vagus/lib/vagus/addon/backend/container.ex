@@ -118,6 +118,7 @@ defmodule Vagus.Addon.Backend.Container do
       # nothing still emits the key rather than omitting it.
       device_cgroup_rules: spec.device_cgroup_rules,
       cap_add: spec.cap_add,
+      cap_drop: spec.cap_drop,
       privileged: false,
       init: spec.init,
       oom_score_adj: @oom_score_adj,

@@ -100,12 +100,29 @@ defmodule Vagus.API.Supervisor do
            max_restarts: 5,
            max_seconds: 30},
           {Vagus.API.Listener, []}
-        ]
+        ] ++ core_socket_children()
       else
         []
       end
 
     Supervisor.init(children, strategy: :one_for_one, max_restarts: 5, max_seconds: 30)
+  end
+
+  # Core's unix socket, a second listener beside the TCP one and held by the
+  # same `ListenerSupervisor`. See `Vagus.API.CoreSocket`.
+  defp core_socket_children do
+    case Vagus.API.CoreSocket.path() do
+      nil ->
+        []
+
+      path ->
+        [
+          Supervisor.child_spec(
+            {Vagus.API.Listener, Vagus.API.CoreSocket.listener_options(path)},
+            id: Vagus.API.CoreSocket.Listener
+          )
+        ]
+    end
   end
 
   defp server_enabled?, do: Application.get_env(:vagus, :api_server_enabled, true)

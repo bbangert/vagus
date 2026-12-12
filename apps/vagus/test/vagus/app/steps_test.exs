@@ -53,6 +53,31 @@ defmodule Vagus.App.StepsTest do
     |> Enum.map(&Map.take(&1, [:source, :target, :read_only, :propagation]))
   end
 
+  describe "build_spec/2 capability drops" do
+    @both %{"app_drop_net_raw" => true, "app_reduced_capabilities" => true}
+
+    defp cap_drop(raw, flags) do
+      {:ok, config} = Config.parse(raw)
+
+      Steps.build_spec(config,
+        access_token: "t",
+        arch: "amd64",
+        data_root: "/data",
+        feature_flags: flags
+      ).cap_drop
+    end
+
+    test "follow the feature flags" do
+      assert cap_drop(mosquitto_raw(), %{}) == []
+      assert cap_drop(mosquitto_raw(), @both) == ["NET_RAW", "AUDIT_WRITE", "MKNOD", "SETFCAP"]
+    end
+
+    test "keep what the app's privileged: asks for" do
+      raw = Map.put(mosquitto_raw(), "privileged", ["NET_RAW"])
+      assert cap_drop(raw, @both) == ["AUDIT_WRITE", "MKNOD", "SETFCAP"]
+    end
+  end
+
   describe "build_spec/2 (hermetic)" do
     setup do
       spec =

@@ -89,7 +89,8 @@ defmodule Vagus.API.Listener do
       this manager adopts by (default `#{inspect(@listener_name)}`); tests
       give each instance its own so they can run against real sockets
     * `:port`, `:ip`, `:plug` — override the values `bandit_options/1`
-      otherwise reads from config
+      otherwise reads from config. `ip: {:local, path}` binds a unix socket
+      instead, and `:port` is then ignored
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -111,6 +112,8 @@ defmodule Vagus.API.Listener do
   """
   @spec bandit_options(keyword()) :: keyword()
   def bandit_options(opts \\ []) do
+    ip = bind_ip(opts)
+
     options = [
       # Upstream's aiohttp server never negotiates response compression, and
       # Bandit's compressor injects `vary: accept-encoding` into every
@@ -119,7 +122,7 @@ defmodule Vagus.API.Listener do
       # Disabling compression is therefore both upstream parity and the only
       # complete fix for the vary half of audit finding D8 (F5).
       plug: Keyword.get(opts, :plug, Dispatcher),
-      port: Keyword.get_lazy(opts, :port, &configured_port/0),
+      port: port(opts, ip),
       # `log_protocol_errors`: Bandit logs a line for each request it cannot
       # parse, some quoting the request, before any plug runs. The caller
       # still gets the status. A plug that raises is still logged.
@@ -153,11 +156,16 @@ defmodule Vagus.API.Listener do
       ]
     ]
 
-    case bind_ip(opts) do
+    case ip do
       nil -> options
       ip -> Keyword.put(options, :ip, ip)
     end
   end
+
+  # A unix socket has no port: Thousand Island requires 0 alongside
+  # `ip: {:local, path}`.
+  defp port(_opts, {:local, _path}), do: 0
+  defp port(opts, _ip), do: Keyword.get_lazy(opts, :port, &configured_port/0)
 
   @doc """
   Asks the manager named `name` to attempt its bind now instead of at its
@@ -224,6 +232,10 @@ defmodule Vagus.API.Listener do
       nil ->
         nil
 
+      # A unix socket path (`Vagus.API.CoreSocket`), passed through as given.
+      {:local, path} = local when is_binary(path) ->
+        local
+
       value ->
         case Network.parse_ip(value) do
           {:ok, ip} ->
@@ -244,7 +256,7 @@ defmodule Vagus.API.Listener do
   def init(opts) do
     state = %{
       supervisor: Keyword.get(opts, :supervisor, Vagus.API.ListenerSupervisor),
-      starter: Keyword.get(opts, :starter, &default_start/2),
+      starter: Keyword.get(opts, :starter, &start_child/2),
       bandit_options: bandit_options(opts),
       listener_name: listener_name(opts),
       retry_ms: Keyword.get(opts, :retry_ms, @retry_ms),
@@ -339,13 +351,11 @@ defmodule Vagus.API.Listener do
   end
 
   defp describe(options) do
-    address =
-      case Keyword.get(options, :ip) do
-        nil -> "0.0.0.0"
-        ip -> Network.format_ip(ip)
-      end
-
-    "#{address}:#{Keyword.get(options, :port)}"
+    case Keyword.get(options, :ip) do
+      {:local, path} -> "unix:#{path}"
+      nil -> "0.0.0.0:#{Keyword.get(options, :port)}"
+      ip -> "#{Network.format_ip(ip)}:#{Keyword.get(options, :port)}"
+    end
   end
 
   # `restart: :temporary` makes this GenServer the sole restart owner. Under
@@ -355,7 +365,13 @@ defmodule Vagus.API.Listener do
   # now taken, monitoring a dead pid and logging `:eaddrinuse` forever. The
   # other half of that trade — surviving a crash of *this* process — is the
   # registered name; see the moduledoc.
-  defp default_start(supervisor, bandit_options) do
+  @doc """
+  Starts a Bandit with `bandit_options` under `supervisor`: the default
+  `:starter`, public so another starter can wrap it
+  (`Vagus.API.CoreSocket.start/2`).
+  """
+  @spec start_child(Supervisor.supervisor(), keyword()) :: DynamicSupervisor.on_start_child()
+  def start_child(supervisor, bandit_options) do
     DynamicSupervisor.start_child(
       supervisor,
       Supervisor.child_spec({Bandit, bandit_options}, restart: :temporary)

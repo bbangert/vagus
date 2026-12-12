@@ -115,6 +115,7 @@ defmodule Vagus.Addon.Backend.ContainerTest do
       spec =
         container_spec(
           cap_add: ["NET_ADMIN"],
+          cap_drop: ["NET_RAW"],
           tmpfs: %{"/tmp" => "", "/dev/shm" => ""},
           pid_mode: "host",
           uts_mode: "host",
@@ -122,6 +123,7 @@ defmodule Vagus.Addon.Backend.ContainerTest do
         )
 
       assert spec.cap_add == ["NET_ADMIN"]
+      assert spec.cap_drop == ["NET_RAW"]
       assert spec.tmpfs == %{"/tmp" => "", "/dev/shm" => ""}
       assert spec.pid_mode == "host"
       assert spec.uts_mode == "host"
