@@ -2,14 +2,14 @@
 # pip wheels (dbus-fast, lxml) ship manylinux aarch64 builds. The BEAM comes from hexpm
 # because bookworm only packages OTP 25 and `vagus` must speak dist to the board's OTP 29;
 # the final stage uses the same bookworm snapshot so the copied binaries find their glibc.
-ARG DEBIAN_TAG=bookworm-20260713-slim
-ARG BEAM_IMAGE=docker.io/hexpm/elixir:1.20.2-erlang-29.0.3-debian-bookworm-20260713-slim
+ARG DEBIAN_TAG=bookworm-20261123-slim
+ARG BEAM_IMAGE=docker.io/hexpm/elixir:1.20.5-erlang-29.2-debian-bookworm-20261123-slim
 
 FROM ${BEAM_IMAGE} AS beam
 
 # pylzma (an edlclient dependency) has no wheel, so the compiler stays in this stage.
 FROM docker.io/library/debian:${DEBIAN_TAG} AS pybuild
-ARG EDL_COMMIT=1cda1a616748d608667b2d13b73a28d3197ceb45
+ARG EDL_COMMIT=c3d1dd31cd9b7c98e285fd5cf813cca5b5dd6d81
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl gcc libc6-dev python3-dev python3-venv libusb-1.0-0-dev \
@@ -27,7 +27,7 @@ RUN python3 -m venv /opt/venv \
 
 FROM docker.io/library/debian:${DEBIAN_TAG}
 
-ARG CLAUDE_VERSION=2.1.289
+ARG CLAUDE_VERSION=2.1.346
 ARG VERIFY_CLAUDE=1
 
 # libtinfo6/libstdc++6 (beam.smp), libssl3 (crypto NIF), zlib1g, libsctp1 (gen_sctp).
@@ -70,7 +70,7 @@ RUN for b in erl erlc escript epmd run_erl to_erl ct_run dialyzer typer; do \
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 
 RUN erl -noshell -eval 'io:format("~s~n",[erlang:system_info(otp_release)]), halt().' | grep -qx 29 \
- && elixir -e 'IO.puts System.version()' | grep -qx 1.20.2 \
+ && elixir -e 'IO.puts System.version()' | grep -qx 1.20.5 \
  && elixir -e ':crypto.strong_rand_bytes(1)'
 
 # /work is the trusted project dir: Claude never saves workspace trust for $HOME.
@@ -96,7 +96,7 @@ ENV PATH=/home/agent/.local/bin:$PATH
 
 # Guarded so a QEMU cross build, where the native binary may not execute, can skip it.
 # The output is `<version> (Claude Code)`; matching the version plus its space keeps
-# 2.1.2890 from passing for 2.1.289.
+# 2.1.3460 from passing for 2.1.346.
 RUN if [ "$VERIFY_CLAUDE" = 1 ]; then \
       v=$(claude --version); \
       case "$v" in "$CLAUDE_VERSION "*) ;; \

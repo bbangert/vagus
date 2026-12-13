@@ -23,9 +23,7 @@ Edit `ARG CLAUDE_VERSION` in `images/agent-base/Containerfile`, confirm the nati
 
 ## Bumping the BEAM
 
-The `BEAM_IMAGE` build arg (a `hexpm/elixir` tag) must match the OTP and Elixir pinned in `.github/workflows/release.yml` (`OTP_VERSION`, `ELIXIR_VERSION`).
-
-The match is by OTP release, not erts patch: hexpm's OTP 29.0.3 ships erts 17.0.3 while the board runs erts 17.0.6. Distribution only needs the same major.
+The `BEAM_IMAGE` build arg (a `hexpm/elixir` tag) must be the same OTP major as `OTP_VERSION` in `.github/workflows/release.yml`, because `vagus` speaks distribution to the board and that only needs the same major. The OTP patch release and the Elixir version are the image's own pins and need not track the firmware's; the image's OTP 29.2 ships erts 17.1.3.
 
 ## Local test builds
 
