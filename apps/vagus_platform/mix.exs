@@ -7,7 +7,10 @@ defmodule VagusPlatform.MixProject do
 
   def project do
     [
-      app: @app,
+      # Spelled out, not `@app`: argus_beam's design review finds an
+      # umbrella's apps by reading each apps/*/mix.exs for a literal atom
+      # after the app key, and skips an app named through an attribute.
+      app: :vagus_platform,
       version: @version,
       build_path: "../../_build",
       config_path: "../../config/config.exs",
