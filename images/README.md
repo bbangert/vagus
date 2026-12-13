@@ -25,7 +25,7 @@ Edit `ARG CLAUDE_VERSION` in `images/agent-base/Containerfile`, confirm the nati
 
 The `BEAM_IMAGE` build arg (a `hexpm/elixir` tag) must match the OTP and Elixir pinned in `.github/workflows/release.yml` (`OTP_VERSION`, `ELIXIR_VERSION`).
 
-The match is by OTP release, not erts patch: hexpm's OTP 29.0.3 ships erts 17.0.3 while the board runs erts 17.0.6. Distribution only needs the same major.
+The match is by OTP release, not erts patch: the image's OTP 29.2 ships erts 17.1.3, and the board's OTP patch release can differ. Distribution only needs the same major.
 
 ## Local test builds
 
