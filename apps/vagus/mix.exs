@@ -158,15 +158,6 @@ defmodule Vagus.MixProject do
       # (bbangert/improv#2).
       {:improv, "~> 0.2.0"},
 
-      # bluez's compile-time macro dep, overridden as a git checkout pinned
-      # to its release tag: the hex package's mix.exs derives its version
-      # from `git describe --always --tags` at compile time, and a hex dep
-      # dir isn't a git repo — describe walks up into THIS repo, which has
-      # no tags, yielding a bare sha that Mix rejects as a Version. A git
-      # checkout at the tag makes describe answer "0.5.4" deterministically
-      # (locally and in CI).
-      {:typedstruct, github: "saleyn/typedstruct", tag: "0.5.4", override: true, runtime: false},
-
       # Vagus.Provisioner and Vagus.Runtime.Host read vintage_net properties
       # directly (compile-time `Mix.target()` branching keeps those
       # references out of the :host build — vintage_net itself is only ever
