@@ -119,7 +119,7 @@ defmodule Vagus.MixProject do
       # compile on :host for the router/updater tests — its fwup/reboot
       # side effects all sit behind injectable seams (:devpath_fn,
       # :reboot_fn, ...), so nothing hardware touches the host build.
-      {:nerves_github_updater, "~> 0.3.0"},
+      {:nerves_github_updater, "~> 0.3.2"},
 
       # Build-time only (`runtime: false`), never in a release: the globally
       # installed nerves_bootstrap archive (needed by vagus_platform's
