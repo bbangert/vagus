@@ -26,12 +26,17 @@ defmodule Vagus.API.ListenerLogTest do
 
   @marker "zz-marker\e[31m"
   @long String.duplicate(@marker, 2_000)
+  # Past Bandit's default `max_header_length` (32_768 bytes since Bandit
+  # 1.16). Under it, Bandit reads the header in full and answers 400 for its
+  # control bytes instead of 431.
+  @long_header String.duplicate(@marker, 3_000)
 
   @rejected [
     garbage_request_line: {"#{@marker} #{@marker}\r\n\r\n", "HTTP/1.1 400"},
     header_without_colon: {"GET /info HTTP/1.1\r\nhost: x\r\n#{@marker}\r\n\r\n", "HTTP/1.1 400"},
     oversize_request_line: {"GET /#{@long} HTTP/1.1\r\nhost: x\r\n\r\n", "HTTP/1.1 414"},
-    oversize_header: {"GET /info HTTP/1.1\r\nhost: x\r\nx-big: #{@long}\r\n\r\n", "HTTP/1.1 431"},
+    oversize_header:
+      {"GET /info HTTP/1.1\r\nhost: x\r\nx-big: #{@long_header}\r\n\r\n", "HTTP/1.1 431"},
     # Bandit rejects control bytes in a field value (400) before it counts
     # headers, so the repeated header carries a marker without the escape.
     too_many_headers:
