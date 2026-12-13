@@ -507,6 +507,13 @@ defmodule Vagus.App.OrchestratorTest do
 
     name = start_orchestrator(apps, %{boot_start: start}, stage_timeout: 60_000)
     assert_receive {:svc, unit}, 5_000
+    # "broker" is native, so the native stage starts it once, and the
+    # services stage starts it again beside "svc". That second start belongs
+    # to the stage in flight, but its unit is a task of its own: on a loaded
+    # runner it can be scheduled after "svc" is released, and would then read
+    # below as a start begun after the unit returned. Take both starts first.
+    assert_receive {:boot_start, "broker"}, 5_000
+    assert_receive {:boot_start, "broker"}, 5_000
     %{task: %Task{pid: boot}} = :sys.get_state(name)
     boot_ref = Process.monitor(boot)
 

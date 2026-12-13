@@ -5,7 +5,10 @@ defmodule Vagus.Devices.WatcherTest do
 
   alias Vagus.Devices.Watcher
 
-  @receive_ms 2_000
+  # Only ever an assert_receive bound, so a passing run never waits it out.
+  # Generous because a loaded CI runner has stalled past 2 s between the
+  # watcher being sent a message and its broadcast arriving.
+  @receive_ms 10_000
 
   setup do
     ctx = "watcher" |> tmp_root() |> bench()

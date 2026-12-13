@@ -6,6 +6,11 @@ defmodule Vagus.PatchesTest do
 
   @moduletag :capture_log
 
+  # The boot load compiles a patch before its hook reports in. Compiling is
+  # CPU-bound, and on a loaded CI runner it has taken over 1 s. This is only
+  # an assert_receive bound, so a passing run never waits it out.
+  @compile_ms 10_000
+
   setup do
     n = System.unique_integer([:positive])
     root = Path.join(System.tmp_dir!(), "patches_#{n}")
@@ -475,7 +480,7 @@ defmodule Vagus.PatchesTest do
       s = start(root)
 
       assert {:ok, :started} = Patches.boot_load(s)
-      assert_receive {:compiling, compiler}, 1_000
+      assert_receive {:compiling, compiler}, @compile_ms
       assert Patches.load("b", s) == {:error, :boot_loading}
       assert Patches.unload("b", s) == {:error, :boot_loading}
       refute Code.ensure_loaded?(m)
@@ -493,7 +498,7 @@ defmodule Vagus.PatchesTest do
       s = start(root, task_supervisor: sup)
 
       assert {:ok, :started} = Patches.boot_load(s)
-      assert_receive {:compiling, compiler}, 1_000
+      assert_receive {:compiling, compiler}, @compile_ms
       assert [_task] = Task.Supervisor.children(sup)
 
       send(compiler, :go)
