@@ -434,7 +434,7 @@ jobs:
     # the agent board's `agent_memory` app runs.
     services:
       postgres:
-        image: pgvector/pgvector:0.8.7-pg17
+        image: pgvector/pgvector:1.0.0-pg17
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: memory
