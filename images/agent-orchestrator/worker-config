@@ -88,12 +88,14 @@ out=$(mktemp "$scratch/out.XXXXXX")
 cat > "$out" <<'RULES'
 # Board memory
 
-The `vagus-memory` MCP server is this board's shared, persistent memory.
+The `vagus-memory` MCP server is persistent memory shared with every board on the network.
 
 - Before you start, `recall` what earlier tasks learned about this work.
 - As you go, `journal` what you tried and what happened, so a restart can resume.
 - Before you report, `remember` what you learned that the next task would need.
 - Never store secrets in memory: no passwords, tokens, keys or cookies.
+
+If a memory call fails, the memory hub is down: say so in your report and carry on without it.
 RULES
 mv -T -- "$out" "$dir/CLAUDE.md"
 
