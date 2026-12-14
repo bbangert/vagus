@@ -258,11 +258,13 @@ What Vagus adds and does:
   (`Nerves.Runtime.serial_number/0`), always overwritten, never taken from the
   client.
 - `X-Vagus-Task` is passed through from the client; failing that `?task=`,
-  failing that `peer:<ip>`. Any other `X-Vagus-*` header is dropped.
+  failing that `peer:<ip>`. Any other `X-Vagus-*` header is dropped. A client
+  value is used only if it is 1 to 256 printable ASCII characters; otherwise
+  the next fallback applies.
 - POST and DELETE are forwarded; the response is streamed back, not buffered.
 - 503 when `hub_url` is unset or the board has no serial number; 502 when the
-  hub is unreachable (3 s connect timeout). Both carry a JSON-RPC error body.
-  There is no local fallback.
+  hub is unreachable (3 s connect timeout, 30 s response timeout). Both carry a
+  JSON-RPC error body. There is no local fallback.
 
 Free text is redacted for credentials at the hub, and a name, scope, task,
 device id or capture path that looks like one is refused (`secret_rejected`).
@@ -280,8 +282,9 @@ POST /addons/vagus_memory/options
 {"options": {"hub_url": "http://<hub>:4001/memory/mcp"}}
 ```
 
-The option is read when the app starts. `vagus_memory` is protected, so the API
-refuses to restart it: reboot the board for a change to take effect.
+The option is read on every request, so a change applies to the next call with
+no restart. `{"options": null}` clears it. A stored value that is not an http(s)
+URL with a host, or that points back at this endpoint, also answers 503.
 
 **Upgrade.** A board that was running the earlier local store has its installed
 `agent_memory` app and its data removed on upgrade. Existing memories are not
