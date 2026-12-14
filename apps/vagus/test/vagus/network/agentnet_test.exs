@@ -28,7 +28,7 @@ defmodule Vagus.Network.AgentnetTest do
     end
   end
 
-  test "an internal /24 with the host on .1 and the DB on .2" do
+  test "an internal /24 with the host on .1 and dynamic leases in the top half" do
     assert Agentnet.spec() == %NetworkSpec{
              name: "agentnet",
              driver: :bridge,
@@ -41,7 +41,6 @@ defmodule Vagus.Network.AgentnetTest do
 
     assert Agentnet.name() == "agentnet"
     assert Agentnet.gateway() == "172.30.40.1"
-    assert Agentnet.memory_ip() == "172.30.40.2"
   end
 
   test "off the agent flavor it does nothing", %{fake: fake, ip: ip} do

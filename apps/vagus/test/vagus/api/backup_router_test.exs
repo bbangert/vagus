@@ -284,24 +284,26 @@ defmodule Vagus.API.BackupRouterTest do
       assert {:ok, %{state: :started, wanted: :started}} = app_info("vagus")
     end
 
-    test "the protected memory app is restored: its backup is its recovery", %{data_root: dr} do
-      install("agent_memory", dr)
-      slug = create_backup("agent_memory")
-      data_dir = Path.join([dr, "addons", "data", "agent_memory"])
+    test "a protected app other than the orchestrator is restored", %{data_root: dr} do
+      install("core_restore_p", dr)
+      slug = create_backup("core_restore_p")
+      data_dir = Path.join([dr, "addons", "data", "core_restore_p"])
       File.write!(Path.join(data_dir, "f.txt"), "mutated")
 
-      protect(["agent_orchestrator", "agent_memory"])
+      protect(["agent_orchestrator", "core_restore_p"])
       put_env_for_test(:orchestrator_app, "agent_orchestrator")
 
       conn =
-        supervisor_call(:post, "/backups/#{slug}/restore/partial", %{"addons" => ["agent_memory"]})
+        supervisor_call(:post, "/backups/#{slug}/restore/partial", %{
+          "addons" => ["core_restore_p"]
+        })
 
       assert conn.status == 200, conn.resp_body
       job = body(supervisor_call(:get, "/jobs/#{body(conn)["data"]["job_id"]}"))["data"]
       assert job["done"] == true
       assert job["errors"] == []
       assert File.read!(Path.join(data_dir, "f.txt")) == "hello"
-      assert {:ok, %{state: :started}} = app_info("agent_memory")
+      assert {:ok, %{state: :started}} = app_info("core_restore_p")
     end
 
     test "a non-empty password -> 400" do

@@ -271,33 +271,12 @@ defmodule Vagus.App.UnitsTest do
       assert config.host_dbus == Vagus.Bluetooth.daemons_present?()
     end
 
-    test "the agent memory parses as a cold-backup bridged container app" do
-      assert {:ok, config} = Units.builtin_config("agent_memory")
-
-      assert %{
-               slug: "agent_memory",
-               image: "docker.io/pgvector/pgvector",
-               version: "pg17",
-               backend: :container,
-               startup: "application",
-               boot: "auto",
-               init: false,
-               host_network: false,
-               backup: "cold",
-               watchdog: "tcp://[HOST]:5432",
-               arch: ["aarch64"],
-               ports: %{}
-             } = config
-
-      assert Vagus.App.Steps.build_spec(config, arch: "aarch64").image ==
-               "docker.io/pgvector/pgvector:pg17"
+    test "the memory server is native only where the allowlist names it" do
+      assert {:ok, %{slug: "vagus_memory", backend: :native, boot: "auto", version: "2.0.0"}} =
+               Units.builtin_config("vagus_memory")
 
       refute Units.builtin_native?("agent_memory")
-    end
-
-    test "the memory server is native only where the allowlist names it" do
-      assert {:ok, %{slug: "vagus_memory", backend: :native, boot: "auto", version: "1.0.0"}} =
-               Units.builtin_config("vagus_memory")
+      assert Units.builtin_config("agent_memory") == {:error, :no_builtin}
 
       refute Units.builtin_native?("vagus_memory")
 
@@ -318,23 +297,14 @@ defmodule Vagus.App.UnitsTest do
   describe "installing the agent apps" do
     setup do
       prev = Application.get_env(:vagus, :protected_apps)
-      prev_memory = Application.get_env(:vagus, :memory_app)
       prev_backend = Application.get_env(:vagus, :addon_backend)
-      # The memory app is bridged, so its start ensures agentnet.
-      Vagus.Runtime.Engine.Fake.start_global()
       Application.put_env(:vagus, :addon_backend, Vagus.Addon.Backend.Fake)
-      Application.put_env(:vagus, :protected_apps, ["agent_orchestrator", "agent_memory"])
-      Application.put_env(:vagus, :memory_app, "agent_memory")
+      Application.put_env(:vagus, :protected_apps, ["agent_orchestrator"])
 
       on_exit(fn ->
         forget_app("agent_orchestrator")
-        forget_app("agent_memory")
 
-        for {key, value} <- [
-              protected_apps: prev,
-              memory_app: prev_memory,
-              addon_backend: prev_backend
-            ] do
+        for {key, value} <- [protected_apps: prev, addon_backend: prev_backend] do
           if value,
             do: Application.put_env(:vagus, key, value),
             else: Application.delete_env(:vagus, key)
@@ -342,29 +312,27 @@ defmodule Vagus.App.UnitsTest do
       end)
     end
 
-    test "records each booting and revived after a crash, which no request then changes" do
-      for slug <- ["agent_orchestrator", "agent_memory"] do
-        assert Units.install_default(slug) == :installed
-        assert {:ok, %{boot: "auto", watchdog: true, wanted: :started}} = app_info(slug)
+    test "records the orchestrator booting and revived after a crash, which no request then changes" do
+      slug = "agent_orchestrator"
+      assert Units.install_default(slug) == :installed
+      assert {:ok, %{boot: "auto", watchdog: true, wanted: :started}} = app_info(slug)
 
-        assert {:error, :protected} = Vagus.App.set(slug, watchdog: false)
-        assert {:error, :protected} = Vagus.App.set(slug, boot: "manual")
-        assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
+      assert {:error, :protected} = Vagus.App.set(slug, watchdog: false)
+      assert {:error, :protected} = Vagus.App.set(slug, boot: "manual")
+      assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
 
-        {:ok, saved} = Vagus.App.File.read(slug)
-        data = Vagus.App.Policy.init_data(slug, saved)
-        assert Vagus.App.Policy.restart?(data, false)
-      end
+      {:ok, saved} = Vagus.App.File.read(slug)
+      data = Vagus.App.Policy.init_data(slug, saved)
+      assert Vagus.App.Policy.restart?(data, false)
     end
 
     test "one already installed without its protected settings gets them back" do
-      for slug <- ["agent_orchestrator", "agent_memory"] do
-        {:ok, config} = Units.builtin_config(slug)
-        install_app(config, boot: "manual", watchdog: false)
+      slug = "agent_orchestrator"
+      {:ok, config} = Units.builtin_config(slug)
+      install_app(config, boot: "manual", watchdog: false)
 
-        assert Units.install_default(slug) == :present
-        assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
-      end
+      assert Units.install_default(slug) == :present
+      assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
     end
   end
 

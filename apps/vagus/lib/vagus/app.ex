@@ -381,16 +381,9 @@ defmodule Vagus.App do
     orchestrator != nil and slug == orchestrator
   end
 
-  @doc "The agent flavor's memory DB app, on the internal `agentnet` (`Vagus.Network.Agentnet`)."
-  @spec memory_app?(String.t() | nil) :: boolean()
-  def memory_app?(slug) do
-    memory = Application.get_env(:vagus, :memory_app)
-    memory != nil and slug == memory
-  end
-
   @doc """
   The agent flavor's own apps (`:protected_apps`: the orchestrator and its
-  memory DB), and Vagus's own admin panel. A request may not stop, restart
+  memory server), and Vagus's own admin panel. A request may not stop, restart
   or uninstall one, nor change its `boot` or `watchdog`: from inside the
   board that is the agent cutting off its own control or memory, and for
   the panel, the operator's way to the device's SSH key. `update/2` stays allowed, since
@@ -399,8 +392,7 @@ defmodule Vagus.App do
 
   `restore/5` is refused for the orchestrator, as it would overwrite the
   live login under it, and for the panel, whose backed-up `wanted` could
-  leave it stopped across reboots; the memory DB's backup is how it is
-  recovered.
+  leave it stopped across reboots.
   """
   @spec protected?(String.t() | nil) :: boolean()
   def protected?(slug),

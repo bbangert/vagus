@@ -83,7 +83,7 @@ defmodule Vagus.App.Gates do
 
     warn_unless_ok(
       Vagus.Network.Agentnet.ensure(opts),
-      "agentnet bridge; the agent memory app may not start"
+      "agentnet bridge; workers may not reach the memory endpoint"
     )
 
     Network.ensure_supervisor_ip(opts)
