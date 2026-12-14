@@ -197,12 +197,14 @@ defmodule Vagus.App.Units do
   }
 
   # Native, so it runs only where `:native_addon_slugs` allows it (the agent
-  # flavor); its image is a placeholder that is never pulled.
+  # flavor); its image is a placeholder that is never pulled. `hub_url` has
+  # no default: the hub is a host on the operator's LAN, and memory sent to
+  # a guessed one would leave the board unnoticed.
   @vagus_memory %{
     "name" => "Agent memory server",
-    "version" => "1.0.0",
+    "version" => "2.0.0",
     "slug" => "vagus_memory",
-    "description" => "MCP memory tools for the board's containers, over the agent memory DB.",
+    "description" => "MCP memory tools for the board's containers, forwarded to the memory hub.",
     "arch" => ["amd64", "aarch64", "armv7", "armhf", "i386"],
     "backend" => "native",
     "image" => "local/vagus_memory",
@@ -211,7 +213,7 @@ defmodule Vagus.App.Units do
     "init" => false,
     "host_network" => false,
     "options" => %{},
-    "schema" => %{}
+    "schema" => %{"hub_url" => "url?"}
   }
 
   @doc """

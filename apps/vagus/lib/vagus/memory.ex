@@ -1,26 +1,22 @@
 defmodule Vagus.Memory do
   @moduledoc """
-  The agent flavor's memory server: the native app `vagus_memory`, run in
-  Vagus's own tree (`Vagus.Addon.Backend.Native`) over the board's
-  Postgres + pgvector app (`agent_memory`, on agentnet). Containers reach
-  it as MCP tools over Streamable HTTP (`Vagus.Memory.MCP`) on port 8890;
-  the functions here are the same operations for callers in the BEAM, over
-  dist too.
-
-  Every operation returns `{:ok, _}` or `{:error, _}`; `:db_unavailable`
-  while Postgres is unreachable or the schema is not yet applied,
-  `:unavailable` when this app is not running.
-
-  The embedder is `config :vagus, Vagus.Memory, embedder: Module`
-  (`Vagus.Memory.Embedder`), `Vagus.Memory.Embedder.None` by default.
+  The agent flavor's memory endpoint: the native app `vagus_memory`, run in
+  Vagus's own tree (`Vagus.Addon.Backend.Native`). The board's containers
+  reach the memory tools as MCP over Streamable HTTP on port 8890, and
+  `Vagus.Memory.Forwarder` passes each request on to the memory hub, one
+  store shared by every board. The hub's URL is the app's `hub_url` option,
+  with no default.
   """
 
   use Supervisor
 
-  alias Vagus.Memory.{Embedder, MCP, Store}
+  alias Vagus.App
+  alias Vagus.Memory.Forwarder
   alias Vagus.Network.Agentnet
 
   @port 8890
+  @slug "vagus_memory"
+  @not_configured "memory hub not configured: set the vagus_memory app's hub_url option"
 
   @spec start_link(keyword()) :: Supervisor.on_start()
   def start_link(opts \\ []),
@@ -29,92 +25,89 @@ defmodule Vagus.Memory do
   @spec port() :: pos_integer()
   def port, do: @port
 
-  defdelegate remember(kind, scope, text, opts \\ []), to: Store
-  defdelegate recall(query, opts \\ []), to: Store
-  defdelegate journal(task, entry, opts \\ []), to: Store
-  defdelegate device_note(device_id, text, opts \\ []), to: Store
-  defdelegate capture_register(path, meta, opts \\ []), to: Store
-  defdelegate forget(id, reason, opts \\ []), to: Store
-  defdelegate status(opts \\ []), to: Store
-  defdelegate reembed(model, opts \\ []), to: Store
+  @doc """
+  The hub's MCP URL, read from the app's saved options on every call, so a
+  `POST /addons/vagus_memory/options` applies to the next request with no
+  restart. `{:error, message}` when it is unset, not an http(s) URL with a
+  host, or this endpoint itself.
+  """
+  @spec hub() :: {:ok, String.t()} | {:error, String.t()}
+  def hub do
+    case App.info(@slug) do
+      {:ok, %{user_options: %{"hub_url" => url}}} -> hub_url(url)
+      _absent -> {:error, @not_configured}
+    end
+  end
+
+  # Checked here rather than only by the options schema: an install from
+  # before the schema had `hub_url` saves the option unchecked.
+  defp hub_url(url) when url in [nil, ""], do: {:error, @not_configured}
+
+  defp hub_url(url) when is_binary(url) do
+    case URI.new(url) do
+      {:ok, %URI{scheme: scheme, host: host} = uri}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        if loop?(uri),
+          do: {:error, "memory hub URL #{url} is this board's own memory endpoint"},
+          else: {:ok, url}
+
+      _invalid ->
+        {:error, "memory hub URL #{inspect(url)} is not an http(s) URL with a host"}
+    end
+  end
+
+  defp hub_url(url), do: {:error, "memory hub URL #{inspect(url)} is not a string"}
+
+  # Every request would come back here and go out again until the client
+  # gave up.
+  defp loop?(%URI{host: host, port: @port}) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, {127, _, _, _}} -> true
+      {:ok, {0, 0, 0, 0}} -> true
+      {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+      {:ok, address} -> address == gateway()
+      {:error, _not_an_address} -> String.downcase(host) == "localhost"
+    end
+  end
+
+  defp loop?(_uri), do: false
+
+  defp gateway do
+    {:ok, address} = :inet.parse_address(String.to_charlist(Agentnet.gateway()))
+    address
+  end
 
   @doc """
-  Options (tests): `:repo`, `:store`, `:tasks` names; `:db` Postgrex
-  options merged over the agentnet DB's and config's `:db`; `:pool`, false
-  to start no pool (config's, default true), so every operation is
-  `:db_unavailable`; `:embedder`; `:retry_ms`, the first schema-init
-  retry; `:listen`, default `Vagus.Flavor.agent?/0`.
+  Options (tests): `:finch`, the pool's name; `:listen`, default
+  `Vagus.Flavor.agent?/0`; `:forwarder`, options for `Vagus.Memory.Forwarder`.
   """
   @impl Supervisor
   def init(opts) do
-    repo = Keyword.get(opts, :repo, __MODULE__.Repo)
-    store = Keyword.get(opts, :store, Store)
-    tasks = Keyword.get(opts, :tasks, __MODULE__.TaskSupervisor)
+    finch = Keyword.get(opts, :finch, __MODULE__.Finch)
+    forwarder = [finch: finch] ++ Keyword.get(opts, :forwarder, [])
 
-    config = Application.get_env(:vagus, __MODULE__, [])
-    embedder = Keyword.get_lazy(opts, :embedder, fn -> config[:embedder] || Embedder.None end)
-
-    db =
-      repo
-      |> db_options()
-      |> Keyword.merge(Keyword.get(config, :db, []))
-      |> Keyword.merge(Keyword.get(opts, :db, []))
-
-    pool =
-      if Keyword.get(opts, :pool, Keyword.get(config, :pool, true)),
-        do: [{Postgrex, db}],
-        else: []
-
+    # Its own pool: `Vagus.Ingress.Finch` is bound to the hassio bridge's
+    # source address, which cannot reach the LAN. Mint's default connect
+    # timeout is 30 s, too long for a hub that is simply off.
     children =
-      pool ++
-        [
-          {Store,
-           [name: store, repo: repo, embedder: embedder] ++ Keyword.take(opts, [:retry_ms])},
-          # The admission bound for MCP tool calls: the pool's two
-          # connections serve two at a time and each call is killed at
-          # 15 s, so more waiting tasks than a short queue are only memory.
-          # A call over it is answered busy at once (`Vagus.Memory.MCP`).
-          {Task.Supervisor, name: tasks, max_children: 8}
-        ] ++
+      [{Finch, name: finch, pools: %{default: [conn_opts: [transport_opts: [timeout: 3_000]]]}}] ++
         if(Keyword.get_lazy(opts, :listen, &Vagus.Flavor.agent?/0),
-          do: listeners(store, tasks),
+          do: listeners(forwarder),
           else: []
         )
 
-    # Each child recovers on its own: the store holds no connection, only
-    # the pool's name, and a listener only the store's.
     Supervisor.init(children, strategy: :one_for_one)
   end
 
-  defp db_options(repo) do
-    [
-      name: repo,
-      hostname: Agentnet.memory_ip(),
-      port: 5432,
-      database: "memory",
-      username: "agent",
-      pool_size: 2,
-      types: Vagus.Memory.PostgrexTypes,
-      connect_timeout: 5_000,
-      # A checkout waits about a second, not the caller's whole budget,
-      # while Postgres is down; the connections back off to 30 s apart.
-      queue_target: 1_000,
-      queue_interval: 5_000,
-      backoff_type: :exp,
-      backoff_max: 30_000,
-      parameters: [application_name: "vagus-memory"]
-    ]
-  end
-
   # No auth (the board is root by design): the bind addresses, and the
-  # peer check in `Vagus.Memory.MCP`, are the boundary. The agentnet
+  # peer check in `Vagus.Memory.Forwarder`, are the boundary. The agentnet
   # gateway serves the workers; loopback the host-networked orchestrator
   # and Vagus's own tools. The gateway exists only once agentnet's bridge
   # does, so it is bound with the API listener's `:eaddrnotavail` retry.
   # Names come from a fixed keyword list, not request input.
   # sobelow_skip ["DOS.ModuleConcat"]
-  defp listeners(store, tasks) do
-    plug = {MCP, store: store, tasks: tasks}
+  defp listeners(forwarder) do
+    plug = {Forwarder, forwarder}
 
     [
       {DynamicSupervisor, name: __MODULE__.ListenerSupervisor, strategy: :one_for_one}
