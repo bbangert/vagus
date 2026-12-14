@@ -35,8 +35,11 @@ if flavor == :agent_dev_board do
   # installed one, which runs only natively.
   config :vagus, :native_addon_slugs, ["core_mqtt", "vagus", "vagus_memory"]
 
+  # `agent_memory`, the board-local memory DB, is retired with its data: the
+  # memory now lives on the hub, and nothing imports the old store.
   config :vagus, Vagus.App.Orchestrator,
-    default_apps: ["core_mqtt", "vagus_memory", "agent_orchestrator"]
+    default_apps: ["core_mqtt", "vagus_memory", "agent_orchestrator"],
+    retired_apps: ["agent_memory"]
 
   # No Core admin panel to hand the SSH access key out through, so
   # `Vagus.SSHAccess.Handout` serves it until an operator drops it.

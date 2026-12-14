@@ -28,7 +28,10 @@ defmodule Vagus.App.Orchestrator do
        the session exported when its stage comes. A gate answering
        `{:fatal, reason}` halts the boot there, logged, and so does `dist`
        running out of tries: the flavor is no use without it. A halted boot
-       starts nothing more, and sends no `startup: complete`;
+       starts nothing more, and sends no `startup: complete`. Right after
+       `engine`, each of `retired_apps` (apps the firmware no longer ships)
+       that is installed is uninstalled, container and data dir included;
+       one that fails is logged and tried again next boot;
     4. the stages, each awaited up to its budget, then carried past:
 
        | config `startup`      | stage         |
@@ -106,6 +109,7 @@ defmodule Vagus.App.Orchestrator do
           gate: :tree,
           stage: :native,
           gate: :engine,
+          retire: :apps,
           gate: :network,
           gate: :api,
           install: :container
@@ -117,6 +121,7 @@ defmodule Vagus.App.Orchestrator do
                 gate: :patches,
                 stage: :native,
                 gate: :engine,
+                retire: :apps,
                 gate: :network,
                 gate: :dist,
                 gate: :api,
@@ -129,6 +134,7 @@ defmodule Vagus.App.Orchestrator do
   @defaults [
     boot: false,
     default_apps: [],
+    retired_apps: [],
     gate_tries: 60,
     gate_interval: 5_000,
     tree_interval: 250,
@@ -444,6 +450,28 @@ defmodule Vagus.App.Orchestrator do
   defp step({:gate, name}, running, cfg) do
     gate(name, Map.fetch!(cfg.units.gates, name), cfg, 1)
     if name == :engine, do: listing(cfg), else: running
+  end
+
+  # After the engine gate, so the container goes with the app, and before the
+  # stages: with its builtin spec gone, a retired app would start as an
+  # ordinary bridged app.
+  defp step({:retire, :apps}, running, cfg) do
+    Enum.each(cfg.retired_apps, fn slug ->
+      case run_bounded(fn -> cfg.units.retire.(slug) end, cfg.stage_timeout) do
+        :ok ->
+          Logger.info("Boot: retired app #{slug} uninstalled")
+
+        :absent ->
+          :ok
+
+        failure ->
+          Logger.warning(
+            "Boot: retired app #{slug} not uninstalled (#{inspect(failure)}); the next boot retries"
+          )
+      end
+    end)
+
+    running
   end
 
   # Not awaited: the pull can take minutes, and nothing after it needs the

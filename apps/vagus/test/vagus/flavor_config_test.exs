@@ -82,7 +82,8 @@ defmodule Vagus.FlavorConfigTest do
     assert Enum.sort(vagus[Vagus.App.Orchestrator]) ==
              Enum.sort(
                boot: true,
-               default_apps: ["core_mqtt", "vagus_memory", "agent_orchestrator"]
+               default_apps: ["core_mqtt", "vagus_memory", "agent_orchestrator"],
+               retired_apps: ["agent_memory"]
              )
   end
 

@@ -25,6 +25,7 @@ defmodule Vagus.App.UnitsTest do
     ensure: 1,
     in_flight?: 0,
     install_default: 1,
+    retire: 1,
     follow_firmware: 1,
     builtin_native?: 1,
     native?: 1,
@@ -333,6 +334,56 @@ defmodule Vagus.App.UnitsTest do
 
       assert Units.install_default(slug) == :present
       assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
+    end
+  end
+
+  describe "retiring an app" do
+    setup do
+      prev_backend = Application.fetch_env(:vagus, :addon_backend)
+      prev_root = Application.fetch_env(:vagus, :addon_data_root)
+      root = Path.join(System.tmp_dir!(), "units-retire-#{System.unique_integer([:positive])}")
+      Application.put_env(:vagus, :addon_backend, Vagus.Addon.Backend.Fake)
+      Application.put_env(:vagus, :addon_data_root, root)
+
+      on_exit(fn ->
+        for {key, prev} <- [addon_backend: prev_backend, addon_data_root: prev_root] do
+          case prev do
+            {:ok, value} -> Application.put_env(:vagus, key, value)
+            :error -> Application.delete_env(:vagus, key)
+          end
+        end
+
+        File.rm_rf(root)
+      end)
+
+      Vagus.Addon.Backend.Fake.reset_calls()
+      %{data_dir: Path.join([root, "addons", "data", "agent_memory"])}
+    end
+
+    test "an installed one goes: its container, its file and its data dir", %{data_dir: data_dir} do
+      install_app(app_config("agent_memory", %{"backup" => "cold"}), state: :started)
+      File.mkdir_p!(Path.join(data_dir, "pgdata"))
+      File.write!(Path.join([data_dir, "pgdata", "PG_VERSION"]), "17")
+
+      assert Units.retire("agent_memory") == :ok
+
+      refute "agent_memory" in Vagus.App.slugs()
+      assert Vagus.App.File.read("agent_memory") == :error
+      refute File.exists?(data_dir)
+
+      calls = Vagus.Addon.Backend.Fake.calls_for("addon_agent_memory")
+      assert {:stop, "addon_agent_memory"} in calls
+      assert {:remove, "addon_agent_memory"} in calls
+
+      assert Units.retire("agent_memory") == :absent
+    end
+
+    test "a missing one is :absent and touches nothing", %{data_dir: data_dir} do
+      File.mkdir_p!(data_dir)
+
+      assert Units.retire("agent_memory") == :absent
+      assert Vagus.Addon.Backend.Fake.calls_for("addon_agent_memory") == []
+      assert File.dir?(data_dir)
     end
   end
 

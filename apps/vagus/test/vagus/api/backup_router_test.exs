@@ -306,6 +306,24 @@ defmodule Vagus.API.BackupRouterTest do
       assert {:ok, %{state: :started}} = app_info("core_restore_p")
     end
 
+    test "an archive of the retired agent_memory app is kept, and its restore is refused cleanly",
+         %{data_root: dr} do
+      install("agent_memory", dr)
+      slug = create_backup("agent_memory")
+      :ok = Vagus.App.Units.retire("agent_memory")
+
+      assert {:ok, %{backup: b}} = Backups.get(slug)
+      assert Enum.any?(b["addons"], &(&1["slug"] == "agent_memory"))
+
+      conn =
+        supervisor_call(:post, "/backups/#{slug}/restore/partial", %{"addons" => ["agent_memory"]})
+
+      assert conn.status == 400
+      assert body(conn)["message"] == "Addon agent_memory is not installed"
+      refute "agent_memory" in Vagus.App.slugs()
+      refute File.exists?(Path.join([dr, "addons", "data", "agent_memory"]))
+    end
+
     test "a non-empty password -> 400" do
       conn =
         supervisor_call(:post, "/backups/new/partial", %{"addons" => [], "password" => "secret"})

@@ -25,6 +25,7 @@ defmodule Vagus.App.Units do
       ensure: &ensure/1,
       in_flight?: &Vagus.Host.Shutdown.in_flight?/0,
       install_default: &install_default/1,
+      retire: &retire/1,
       follow_firmware: &follow_firmware/1,
       builtin_native?: &builtin_native?/1,
       native?: &native?/1,
@@ -133,6 +134,14 @@ defmodule Vagus.App.Units do
       Logger.warning("Boot: default app #{slug} settings #{inspect(stale)} not written")
     end
   end
+
+  @doc """
+  Uninstalls an app the firmware no longer ships, through the same operation
+  a request's uninstall runs: its container, file and data dir go. `:absent`
+  when it is not installed.
+  """
+  @spec retire(String.t()) :: :ok | :absent | {:error, term()}
+  def retire(slug), do: if(slug in App.slugs(), do: App.uninstall(slug), else: :absent)
 
   @doc """
   The panel ships with the firmware and no store offers it, so its version
