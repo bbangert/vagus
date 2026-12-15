@@ -130,10 +130,13 @@ device id or capture path that looks like a credential is refused with `secret_r
 Still never store secrets.
 
 The hub is LAN-only with no auth, and there is no local copy or fallback. When it is
-down, every memory call fails with an error (the `vagus-memory` server shows as failed,
-or the call returns an error): say so in your report to Ben and carry on without memory.
-Do not retry in a loop. Its address is the `hub_url` option of the `vagus_memory` app,
-set by Ben; a board with no `hub_url` answers "memory hub not configured".
+down or not configured, every memory call returns an error (if that is already so when
+the session starts, the `vagus-memory` server shows as failed): say so in your report to
+Ben and carry on without memory. Do not retry in a loop. Its address is the `hub_url`
+option of the `vagus_memory` app, set by Ben; a board with no `hub_url` answers "memory
+hub not configured", and a `hub_url` with credentials in it is refused. A call without
+a board id is refused too: the board answers 503 when it has no serial number, and the
+hub answers `missing_board`.
 
 ## Bluetooth
 When available: `vagus eval 'Vagus.Bluetooth.stop()'` frees the adapter; the worker then

@@ -225,12 +225,12 @@ a worker instead:
 ## Memory
 
 **D9, one shared memory hub on the LAN, not a board-local database.** Every
-board's agents use one memory store, served by a hub on Ben's desktop. Agents
-need the network anyway (Claude's API), so a LAN dependency adds nothing the
-board did not already have, and what one board learns is then visible to all of
-them. The board-local store it replaces had no embedder on the board, so recall
-there was keyword-only; the hub embeds and recall is hybrid (meaning plus
-keywords). The cost: memory is down whenever the hub is, and the hub has no
+board's agents use one memory store, served by a hub on a host on the LAN.
+Agents need the network anyway (Claude's API), so a LAN dependency adds nothing
+the board did not already have, and what one board learns is then visible to all
+of them. The hub embeds, so recall is hybrid (meaning plus keywords); `remember`
+may return `embedded: false`, which is normal: the embedding is added a few
+seconds later. The cost: memory is down whenever the hub is, and the hub has no
 auth, so it is LAN-only. Memories are shared across boards and `recall` results
 do not say which board wrote them; journals, tasks and device notes are kept
 per board. `forget` only reaches memories written from the calling board.
@@ -243,11 +243,10 @@ is only for containers that need nothing but the memory server.
 
 **D10, Vagus forwards, it does not store.** The memory tools are served by the
 hub; the optional native app `vagus_memory`, in Vagus's own supervision tree
-(agent flavor only), is a reverse proxy to it. The endpoint and addresses are
-unchanged: MCP's Streamable HTTP transport at `http://172.30.40.1:8890/mcp`
-(host-network containers may use `http://127.0.0.1:8890/mcp`). There is no
-auth: the bind addresses (gateway and loopback) are the boundary, and the peer
-and `Origin` checks are as they were. Tools: `remember(kind, scope, text,
+(agent flavor only), is a reverse proxy to it. The endpoint is MCP's Streamable
+HTTP transport at `http://172.30.40.1:8890/mcp` (host-network containers may use
+`http://127.0.0.1:8890/mcp`). There is no auth: the bind addresses (gateway and
+loopback), a peer check and an `Origin` check are the boundary. Tools: `remember(kind, scope, text,
 refs?)`, `recall(query, scope?, k?)`, `journal(task, entry)`,
 `device_note(device_id, text)`, `capture_register(path, meta)`, `forget(id,
 reason)`.
@@ -256,7 +255,9 @@ What Vagus adds and does:
 
 - `X-Vagus-Board` is the board's serial number
   (`Nerves.Runtime.serial_number/0`), always overwritten, never taken from the
-  client.
+  client. No call reaches the hub without one: a board with no serial number
+  answers 503, and the hub refuses a request without the header
+  (`missing_board`).
 - `X-Vagus-Task` is passed through from the client; failing that `?task=`,
   failing that `peer:<ip>`. Any other `X-Vagus-*` header is dropped. A client
   value is used only if it is 1 to 256 printable ASCII characters; otherwise
@@ -284,7 +285,9 @@ POST /addons/vagus_memory/options
 
 The option is read on every request, so a change applies to the next call with
 no restart. `{"options": null}` clears it. A stored value that is not an http(s)
-URL with a host, or that points back at this endpoint, also answers 503.
+URL with a host, that carries credentials (`user:password@`), or that points
+back at this endpoint, also answers 503. Logs and error bodies show the URL
+without credentials or query.
 
 **Upgrade.** A board that was running the earlier local store has its installed
 `agent_memory` app and its data removed on upgrade. Existing memories are not
