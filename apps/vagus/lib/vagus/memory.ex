@@ -26,17 +26,26 @@ defmodule Vagus.Memory do
   def port, do: @port
 
   @doc """
-  The hub's MCP URL, read from the app's saved options on every call, so a
-  `POST /addons/vagus_memory/options` applies to the next request with no
-  restart. `{:error, message}` when it is unset, not an http(s) URL with a
-  host, or this endpoint itself.
+  Read on every call, so a `POST /addons/vagus_memory/options` applies to the
+  next request with no restart.
   """
   @spec hub() :: {:ok, String.t()} | {:error, String.t()}
   def hub do
-    case App.info(@slug) do
-      {:ok, %{user_options: %{"hub_url" => url}}} -> hub_url(url)
-      _absent -> {:error, @not_configured}
+    # Short of `App.info/1`'s 5 s: every memory request waits on this.
+    case App.ask(@slug, :info, 1_000) do
+      {:ok, {:ok, %{user_options: %{"hub_url" => url}}}} -> hub_url(url)
+      {:ok, _no_hub_url} -> {:error, @not_configured}
+      :absent -> {:error, "memory hub URL unknown: the vagus_memory app did not answer"}
     end
+  end
+
+  @doc """
+  `url` as scheme, host, port and path only: userinfo or a query may carry
+  a credential, and this form goes into logs and error bodies.
+  """
+  @spec redact(String.t()) :: String.t()
+  def redact(url) do
+    URI.to_string(%{URI.parse(url) | userinfo: nil, query: nil, fragment: nil})
   end
 
   # Checked here rather than only by the options schema: an install from
@@ -45,18 +54,22 @@ defmodule Vagus.Memory do
 
   defp hub_url(url) when is_binary(url) do
     case URI.new(url) do
+      # Finch would drop them unsent, so they could only leak.
+      {:ok, %URI{userinfo: userinfo}} when userinfo != nil ->
+        {:error, "memory hub URL #{redact(url)} has credentials, which are not supported"}
+
       {:ok, %URI{scheme: scheme, host: host} = uri}
       when scheme in ["http", "https"] and is_binary(host) and host != "" ->
         if loop?(uri),
-          do: {:error, "memory hub URL #{url} is this board's own memory endpoint"},
+          do: {:error, "memory hub URL #{redact(url)} is this board's own memory endpoint"},
           else: {:ok, url}
 
       _invalid ->
-        {:error, "memory hub URL #{inspect(url)} is not an http(s) URL with a host"}
+        {:error, "memory hub URL #{redact(url)} is not an http(s) URL with a host"}
     end
   end
 
-  defp hub_url(url), do: {:error, "memory hub URL #{inspect(url)} is not a string"}
+  defp hub_url(_url), do: {:error, "memory hub URL is not a string"}
 
   # Every request would come back here and go out again until the client
   # gave up.
@@ -77,20 +90,15 @@ defmodule Vagus.Memory do
     address
   end
 
-  @doc """
-  Options (tests): `:finch`, the pool's name; `:listen`, default
-  `Vagus.Flavor.agent?/0`; `:forwarder`, options for `Vagus.Memory.Forwarder`.
-  """
   @impl Supervisor
   def init(opts) do
     finch = Keyword.get(opts, :finch, __MODULE__.Finch)
     forwarder = [finch: finch] ++ Keyword.get(opts, :forwarder, [])
 
     # Its own pool: `Vagus.Ingress.Finch` is bound to the hassio bridge's
-    # source address, which cannot reach the LAN. Mint's default connect
-    # timeout is 30 s, too long for a hub that is simply off.
+    # source address, which cannot reach the LAN.
     children =
-      [{Finch, name: finch, pools: %{default: [conn_opts: [transport_opts: [timeout: 3_000]]]}}] ++
+      [{Finch, pool(finch)}] ++
         if(Keyword.get_lazy(opts, :listen, &Vagus.Flavor.agent?/0),
           do: listeners(forwarder),
           else: []
@@ -98,6 +106,13 @@ defmodule Vagus.Memory do
 
     Supervisor.init(children, strategy: :one_for_one)
   end
+
+  @doc false
+  # Mint's default connect timeout is 30 s, too long for a hub that is
+  # simply off.
+  @spec pool(atom()) :: keyword()
+  def pool(name),
+    do: [name: name, pools: %{default: [conn_opts: [transport_opts: [timeout: 3_000]]]}]
 
   # No auth (the board is root by design): the bind addresses, and the
   # peer check in `Vagus.Memory.Forwarder`, are the boundary. The agentnet

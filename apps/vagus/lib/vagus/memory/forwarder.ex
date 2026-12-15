@@ -7,19 +7,15 @@ defmodule Vagus.Memory.Forwarder do
   board's (`Vagus.Board.id/0`), `X-Vagus-Task` the client's own if it is a
   sane one, else `?task=`, else `peer:<address>`.
 
-  Only an allowlist of headers crosses in either direction, and the response
-  is streamed chunk by chunk, since the hub answers in SSE. A failure is
-  never answered locally: 503 while the hub URL or the board id is missing
-  or invalid, 502 when the hub refuses, times out or the pool is down, each
-  with a JSON-RPC error body naming the cause.
-
-  Options (tests): `:finch`, `:hub` and `:board` (zero-arity funs shaped as
-  `Vagus.Memory.hub/0` and `Vagus.Board.id/0`), `:receive_timeout`.
+  The response is streamed, since the hub answers in SSE. There is no local
+  fallback: a failure is a 503 or 502 with a JSON-RPC error body.
   """
 
   @behaviour Plug
 
   import Plug.Conn
+
+  alias Vagus.Memory
 
   require Logger
 
@@ -34,7 +30,7 @@ defmodule Vagus.Memory.Forwarder do
   def init(opts) do
     %{
       finch: Keyword.get(opts, :finch, Vagus.Memory.Finch),
-      hub: Keyword.get(opts, :hub, &Vagus.Memory.hub/0),
+      hub: Keyword.get(opts, :hub, &Memory.hub/0),
       board: Keyword.get(opts, :board, &Vagus.Board.id/0),
       receive_timeout: Keyword.get(opts, :receive_timeout, @receive_timeout)
     }
@@ -83,19 +79,26 @@ defmodule Vagus.Memory.Forwarder do
     end
   end
 
-  # Finch raises, or its pool manager exits, while its pool is down (the
-  # subtree mid-restart); both happen before any response event, so the
-  # conn is still unsent.
   defp proxy(conn, url, headers, body, opts) do
     acc = %{conn: conn, url: url, mode: nil, status: nil}
 
-    Finch.build(conn.method, url, headers, body)
-    |> Finch.stream_while(opts.finch, acc, &event/2, receive_timeout: opts.receive_timeout)
+    conn.method
+    |> Finch.build(url, headers, body)
+    |> stream(acc, opts)
     |> finish()
+  end
+
+  # Finch raises with its pool down (the subtree mid-restart) or exhausted,
+  # and exits if a pool dies under it, all before the first event. A raise
+  # or exit in a callback would come out here too, so `relay/2` keeps them
+  # in: past `send_chunked` the conn here is stale and a 502 a second
+  # response.
+  defp stream(request, acc, opts) do
+    Finch.stream_while(request, opts.finch, acc, &relay/2, receive_timeout: opts.receive_timeout)
   rescue
-    exception in ArgumentError -> unreachable(conn, url, Exception.message(exception))
+    exception -> {:error, exception, acc}
   catch
-    :exit, reason -> unreachable(conn, url, inspect(reason))
+    :exit, reason -> {:error, {:exit, reason}, acc}
   end
 
   defp request_headers(conn, board) do
@@ -118,6 +121,18 @@ defmodule Vagus.Memory.Forwarder do
 
   defp valid_task?(_task), do: false
 
+  defp relay(event, acc) do
+    event(event, acc)
+  catch
+    kind, reason ->
+      Logger.warning(
+        "Memory hub #{Memory.redact(acc.url)} response not relayed: " <>
+          Exception.format_banner(kind, reason)
+      )
+
+      {:halt, %{acc | conn: halt(acc.conn), mode: :failed}}
+  end
+
   defp event({:status, status}, acc), do: {:cont, %{acc | status: status}}
 
   defp event({:headers, headers}, acc) do
@@ -136,8 +151,7 @@ defmodule Vagus.Memory.Forwarder do
   defp event({:data, data}, acc) do
     case chunk(acc.conn, data) do
       {:ok, conn} -> {:cont, %{acc | conn: conn}}
-      # The client hung up; nothing more to send it.
-      {:error, _reason} -> {:halt, %{acc | conn: halt(acc.conn)}}
+      {:error, _client_gone} -> {:halt, %{acc | conn: halt(acc.conn)}}
     end
   end
 
@@ -145,22 +159,23 @@ defmodule Vagus.Memory.Forwarder do
 
   defp finish({:ok, acc}), do: acc.conn
 
-  defp finish({:error, error, %{mode: nil} = acc}),
-    do: unreachable(acc.conn, acc.url, Exception.message(error))
+  defp finish({:error, error, %{mode: nil} = acc}) do
+    url = Memory.redact(acc.url)
+    Logger.warning("Memory hub #{url} unreachable: #{describe(error)}")
+    refuse(acc.conn, 502, "memory hub #{url} unreachable: #{describe(error)}")
+  end
 
   # The response has begun, so a second one would raise.
   defp finish({:error, error, acc}) do
-    Logger.warning("Memory hub #{acc.url} stream ended early: #{Exception.message(error)}")
+    Logger.warning("Memory hub #{Memory.redact(acc.url)} stream ended early: #{describe(error)}")
     halt(acc.conn)
   end
 
-  defp unreachable(conn, url, reason) do
-    Logger.warning("Memory hub #{url} unreachable: #{reason}")
-    refuse(conn, 502, "memory hub #{url} unreachable: #{reason}")
-  end
+  defp describe(%{__exception__: true} = exception), do: Exception.message(exception)
+  defp describe(reason), do: inspect(reason)
 
   # A JSON body under an application/json type; the message names only a
-  # configured URL or a transport error.
+  # redacted URL or a transport error.
   # sobelow_skip ["XSS.SendResp"]
   defp refuse(conn, status, message) do
     body = JSON.encode!(%{jsonrpc: "2.0", id: nil, error: %{code: -32_000, message: message}})
