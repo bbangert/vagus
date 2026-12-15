@@ -137,10 +137,13 @@ defmodule Vagus.App.Units do
 
   @doc """
   For an app the firmware does not ship: the same operation a request's
-  uninstall runs, so its container and data dir go with its file.
+  uninstall runs, so its container and data dir go with its file. With the
+  file already gone, whatever an interrupted uninstall left is removed.
   """
   @spec retire(String.t()) :: :ok | :absent | {:error, term()}
-  def retire(slug), do: if(slug in App.slugs(), do: App.uninstall(slug), else: :absent)
+  def retire(slug) do
+    if slug in App.slugs(), do: App.uninstall(slug), else: Steps.remove_leftovers(slug)
+  end
 
   @doc """
   The panel ships with the firmware and no store offers it, so its version

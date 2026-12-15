@@ -378,12 +378,56 @@ defmodule Vagus.App.UnitsTest do
       assert Units.retire("agent_memory") == :absent
     end
 
-    test "a missing one is :absent and touches nothing", %{data_dir: data_dir} do
-      File.mkdir_p!(data_dir)
+    test "an interrupted uninstall's data dir and container go once its file is gone", %{
+      data_dir: data_dir
+    } do
+      File.mkdir_p!(Path.join(data_dir, "pgdata"))
+      refute "agent_memory" in Vagus.App.slugs()
+
+      assert Units.retire("agent_memory") == :ok
+
+      refute File.exists?(data_dir)
+
+      assert {:remove, "addon_agent_memory"} in Vagus.Addon.Backend.Fake.calls_for(
+               "addon_agent_memory"
+             )
 
       assert Units.retire("agent_memory") == :absent
+    end
+
+    test "nothing left is :absent and makes no engine call", %{data_dir: data_dir} do
+      assert Units.retire("agent_memory") == :absent
       assert Vagus.Addon.Backend.Fake.calls_for("addon_agent_memory") == []
-      assert File.dir?(data_dir)
+      refute File.exists?(data_dir)
+    end
+
+    test "a failed cleanup is an error and leaves the dir for the next call", %{
+      data_dir: data_dir
+    } do
+      parent = Path.dirname(data_dir)
+      File.mkdir_p!(Path.join(data_dir, "pgdata"))
+      File.chmod!(parent, 0o500)
+      on_exit(fn -> File.chmod(parent, 0o700) end)
+
+      # root ignores the mode, so the removal would succeed.
+      if match?({:error, _}, File.touch(Path.join(parent, ".probe"))) do
+        capture_log(fn ->
+          assert {:error, {:remove_data_dir, _reason}} = Units.retire("agent_memory")
+        end)
+
+        assert File.dir?(data_dir)
+        File.chmod!(parent, 0o700)
+        assert Units.retire("agent_memory") == :ok
+        refute File.exists?(data_dir)
+      end
+    end
+
+    test "an unsafe slug is refused, not removed" do
+      capture_log(fn ->
+        assert {:error, {:invalid_slug, "../x"}} = Units.retire("../x")
+      end)
+
+      assert Vagus.Addon.Backend.Fake.calls() == []
     end
   end
 

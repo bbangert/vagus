@@ -1099,11 +1099,36 @@ defmodule Vagus.App.Steps do
     ArgumentError -> :error
   end
 
+  # An uninstall deletes the app file before its data dir, so an interruption
+  # leaves a dir no file names. The data dir is the marker (one stat, no
+  # engine call on a boot with nothing left); its container, which a
+  # tolerated failed remove can also leave, is cleared first and strictly:
+  # a container still running would write into the dir being removed.
+  @spec remove_leftovers(String.t(), keyword()) :: :ok | :absent | {:error, term()}
+  def remove_leftovers(slug, opts \\ []) do
+    cond do
+      not Config.valid_slug?(slug) ->
+        {:error, {:invalid_slug, slug}}
+
+      not data_dir_present?(slug, opts) ->
+        :absent
+
+      true ->
+        with :ok <- stop_and_remove_container(container_name(slug), opts, true),
+             do: remove_data_dir(slug, opts)
+    end
+  end
+
+  # path is internal/config-derived, not request input
+  # sobelow_skip ["Traversal.FileModule"]
+  defp data_dir_present?(slug, opts),
+    do: match?({:ok, _}, File.lstat(data_dir(data_root(opts), slug)))
+
   # path is internal/config-derived, not request input
   # sobelow_skip ["Traversal.FileModule"]
   defp remove_data_dir(slug, opts) do
     if Config.valid_slug?(slug) do
-      case File.rm_rf(Path.join([data_root(opts), "addons", "data", slug])) do
+      case File.rm_rf(data_dir(data_root(opts), slug)) do
         {:ok, _removed} -> :ok
         {:error, reason, path} -> data_dir_failure(slug, path, reason)
       end
