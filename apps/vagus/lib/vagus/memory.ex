@@ -71,8 +71,9 @@ defmodule Vagus.Memory do
 
   defp hub_url(_url), do: {:error, "memory hub URL is not a string"}
 
-  # Every request would come back here and go out again until the client
-  # gave up.
+  # Only a literal address or `localhost` is caught here, for the earlier
+  # and clearer error; any other name could resolve to this listener, which
+  # `Vagus.Memory.Forwarder` catches on the request's second hop.
   defp loop?(%URI{host: host, port: @port}) do
     case :inet.parse_address(String.to_charlist(host)) do
       {:ok, {127, _, _, _}} -> true

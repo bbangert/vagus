@@ -25,6 +25,12 @@ defmodule Vagus.Memory.Forwarder do
   @receive_timeout 30_000
   @request_headers ~w(content-type accept mcp-session-id mcp-protocol-version last-event-id)
   @response_headers ~w(content-type mcp-session-id cache-control)
+  # On every upstream request. A hub URL whose host name resolves to this
+  # listener passes `Memory.hub/0`'s literal-address check; the second hop
+  # carries this and is refused, where it would otherwise loop until the
+  # pool is exhausted. Never in `@request_headers`: a client's own is the
+  # loop signal, not something to pass on.
+  @marker "x-vagus-forwarded"
 
   @impl Plug
   def init(opts) do
@@ -66,6 +72,22 @@ defmodule Vagus.Memory.Forwarder do
   end
 
   defp forward(conn, opts) do
+    if get_req_header(conn, @marker) == [],
+      do: forward_to_hub(conn, opts),
+      else: refuse_loop(conn, opts)
+  end
+
+  defp refuse_loop(conn, opts) do
+    hub =
+      case opts.hub.() do
+        {:ok, url} -> " " <> Memory.redact(url)
+        {:error, _message} -> ""
+      end
+
+    refuse(conn, 503, "memory hub URL#{hub} leads back to this board's own memory endpoint")
+  end
+
+  defp forward_to_hub(conn, opts) do
     with {:hub, {:ok, url}} <- {:hub, opts.hub.()},
          {:board, {:ok, board}} <- {:board, opts.board.()},
          {:body, {:ok, body, conn}} <-
@@ -103,7 +125,7 @@ defmodule Vagus.Memory.Forwarder do
 
   defp request_headers(conn, board) do
     forwarded = for {name, value} <- conn.req_headers, name in @request_headers, do: {name, value}
-    forwarded ++ [{"x-vagus-board", board}, {"x-vagus-task", task(conn)}]
+    forwarded ++ [{"x-vagus-board", board}, {"x-vagus-task", task(conn)}, {@marker, "1"}]
   end
 
   defp task(conn) do

@@ -30,6 +30,7 @@ defmodule Vagus.Memory.ForwarderTest.Settings do
     do: Agent.start_link(fn -> %{hub: nil, board: :error} end, name: __MODULE__)
 
   def put(key, value), do: Agent.update(__MODULE__, &Map.put(&1, key, value))
+  def get(key), do: Agent.get(__MODULE__, &Map.get(&1, key))
   def hub, do: Agent.get(__MODULE__, & &1.hub)
   def board, do: Agent.get(__MODULE__, & &1.board)
 end
@@ -350,6 +351,15 @@ defmodule Vagus.Memory.ForwarderTest do
       assert [%{path: "/memory/mcp", query: "space=lab"}] = Recorder.all()
     end
 
+    test "is marked as forwarded, so a second hop can be told from a client", %{base: base} do
+      request(:post, base <> "/mcp", [], "{}")
+      request(:delete, base <> "/mcp", [{"mcp-session-id", "s"}])
+
+      assert [post, delete] = Recorder.all()
+      assert header(post.headers, "x-vagus-forwarded") == ["1"]
+      assert header(delete.headers, "x-vagus-forwarded") == ["1"]
+    end
+
     test "a DELETE is forwarded with its session id", %{base: base} do
       response = request(:delete, base <> "/mcp", [{"mcp-session-id", "session-client-1"}])
 
@@ -521,6 +531,51 @@ defmodule Vagus.Memory.ForwarderTest do
       assert response.status == 503
       assert rpc_error(response) =~ "board id"
       assert Recorder.all() == []
+    end
+
+    test "of a request already forwarded by a board is a 503 naming the redacted hub, with the hub not called",
+         %{base: base} do
+      Settings.put(:hub, {:ok, "http://user:secret@hub.example:4001/memory/mcp?k=v"})
+      Settings.put(:board, :error)
+      response = request(:post, base <> "/mcp", [{"x-vagus-forwarded", "1"}], "{}")
+
+      assert response.status == 503
+      message = rpc_error(response)
+      assert message =~ "http://hub.example:4001/memory/mcp leads back to this board's own"
+      refute message =~ "secret"
+      refute message =~ "k=v"
+      assert Recorder.all() == []
+
+      Settings.put(:hub, {:error, "memory hub not configured"})
+      response = request(:delete, base <> "/mcp", [{"x-vagus-forwarded", "1"}])
+
+      assert response.status == 503
+
+      assert rpc_error(response) ==
+               "memory hub URL leads back to this board's own memory endpoint"
+    end
+
+    test "of a hub URL that reaches this listener by a path the static check cannot see is relayed from the second hop" do
+      base =
+        start_forwarder(:loop,
+          plug: {Vagus.Memory.ForwarderTest.Probe, test: self()},
+          finch: @pool,
+          hub: fn -> Settings.get(:loop_hub) end,
+          board: &Settings.board/0
+        )
+
+      Settings.put(:loop_hub, {:ok, base <> "/mcp"})
+
+      {micros, response} =
+        :timer.tc(fn -> request(:post, base <> "/mcp", [], ~s({"jsonrpc":"2.0","id":1})) end)
+
+      assert response.status == 503
+      assert rpc_error(response) =~ "leads back to this board's own memory endpoint"
+      assert Recorder.all() == []
+      assert_received {:served, %{status: 503}}
+      assert_received {:served, %{status: 503}}
+      refute_received {:served, _conn}
+      assert micros < 2_000_000
     end
 
     test "to connect is a 502", %{base: base} do
