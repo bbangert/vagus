@@ -374,6 +374,18 @@ defmodule Vagus.App do
       else: unprotected(slug, fn -> command(slug, :uninstall, %{}) end)
   end
 
+  @doc """
+  Boot's uninstall of an app the firmware no longer ships. Its file and data
+  dir go only once its container is stopped and removed; otherwise it stays
+  installed for the next boot to retry.
+  """
+  @spec retire(String.t()) :: :ok | {:error, term()}
+  def retire(slug) do
+    if Config.reserved_slug?(slug),
+      do: {:error, :system_app},
+      else: unprotected(slug, fn -> command(slug, :uninstall, %{retire: true}) end)
+  end
+
   @doc "The agent flavor's orchestrator app, which holds the board's agent login and makes its workers."
   @spec orchestrator?(String.t() | nil) :: boolean()
   def orchestrator?(slug) do

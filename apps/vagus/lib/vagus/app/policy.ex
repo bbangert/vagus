@@ -684,8 +684,14 @@ defmodule Vagus.App.Policy do
   defp steps(:stop, _args, _data), do: [{:stop, nil}]
   defp steps(:restart, _args, _data), do: [{:stop, nil} | start_steps()]
 
-  defp steps(:uninstall, _args, _data),
-    do: [{:stop, nil}, {:delete_file, nil}, {:remove_app, nil}]
+  # A user's uninstall tolerates a stop or remove the engine failed, so a
+  # broken app can still be removed. Boot's retirement of an app the firmware
+  # stopped shipping does not: the file it would delete is what makes the
+  # next boot try again.
+  defp steps(:uninstall, args, _data) do
+    stop = if args[:retire], do: {:stop, :retire}, else: {:stop, nil}
+    [stop, {:delete_file, nil}, {:remove_app, nil}]
+  end
 
   defp steps(:halt, _args, _data), do: [{:halt_stop, nil}]
 
@@ -845,7 +851,7 @@ defmodule Vagus.App.Policy do
 
   # The credential goes before the container: a stopped app's token must not
   # outlive it, and nothing it posts while stopping should land.
-  defp before_task({:stop, nil}, %{run: %{op: :uninstall}} = data) do
+  defp before_task({:stop, arg}, %{run: %{op: :uninstall}} = data) when arg in [nil, :retire] do
     drop = Enum.uniq(Enum.map(tl(keys(data)), &key/1) ++ dns_drop(data))
     timers = cancel_timers(data)
     data = %{data | token: nil, token_hash: nil, ip: nil, wanted: :stopped}
@@ -987,6 +993,11 @@ defmodule Vagus.App.Policy do
     data = put_acc(release(data), :result, {:error, {:stop, reason}})
     advance(put_steps(put_acc(data, :was_running, was_running), [{:start?, nil}]), [])
   end
+
+  # Still installed, as after a failed delete, so the next boot retries.
+  defp on_outcome(:uninstall, :stop, :retire, {:error, reason}, data)
+       when reason not in [:died, :timeout],
+       do: fail(release(data), {:stop, reason}, [{:keys, ingress_keys(data), []}])
 
   defp on_outcome(_op, :stop, _strict, {:error, reason}, data),
     do: cleanup(data, {:stop, reason}, [])
@@ -1202,10 +1213,14 @@ defmodule Vagus.App.Policy do
   defp input(:swap_data, _arg, data), do: %{staging_dir: data.run.args.staging_dir}
 
   defp input(:set_options, _arg, data), do: %{options: data.run.args.options}
-  defp input(:stop, _arg, %{refused: true}), do: %{refused: true}
-  defp input(:stop, :strict, _data), do: %{strict: true}
+  defp input(:stop, :strict, data), do: Map.put(stop_input(data), :strict, true)
+  defp input(:stop, :retire, data), do: Map.put(stop_input(data), :strict, :remove)
+  defp input(:stop, _arg, data), do: stop_input(data)
   defp input(:remove_app, _arg, data), do: %{refused: data.refused}
   defp input(_name, _arg, _data), do: %{}
+
+  defp stop_input(%{refused: true}), do: %{refused: true}
+  defp stop_input(_data), do: %{}
 
   # Coarse waypoints for the update job's progress bar.
   defp stage(:update, :pull), do: {"pull_image", 20}

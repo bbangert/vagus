@@ -148,7 +148,7 @@ defmodule Vagus.App.Steps do
     :ok = stop_refused_native(input, id)
     was_running = match?({:ok, :running}, backend(opts).state(id))
 
-    with :ok <- stop_and_remove_container(id, opts, input[:strict] == true),
+    with :ok <- stop_and_remove_container(id, opts, input[:strict]),
          do: {:ok, %{was_running: was_running}}
   end
 
@@ -1032,16 +1032,26 @@ defmodule Vagus.App.Steps do
 
   # An absent or stopped container is success; otherwise a failing daemon must
   # not keep a stop from completing, unless the stop is strict. A failed
-  # remove leaves the container stopped, so it is tolerated either way.
-  defp stop_and_remove_container(id, opts, strict?) do
-    with :ok <- stop_container(id, opts, strict?) do
-      with {:error, reason} <- backend(opts).remove(id, opts),
-           do:
-             Logger.warning(
-               "Vagus.App.Steps: remove #{id} failed (tolerated): #{inspect(reason)}"
-             )
+  # remove leaves the container stopped, so it is tolerated unless `:remove`
+  # asks for it too: a retirement deletes the file and data dir that are its
+  # only retry marker, and a container left behind would never be retried.
+  defp stop_and_remove_container(id, opts, strict) do
+    with :ok <- stop_container(id, opts, strict in [true, :remove]),
+         do: remove_container(id, opts, strict == :remove)
+  end
 
-      :ok
+  defp remove_container(id, opts, strict?) do
+    case backend(opts).remove(id, opts) do
+      result when result in [:ok, {:error, :not_found}] ->
+        :ok
+
+      {:error, reason} when strict? ->
+        Logger.error("Vagus.App.Steps: remove #{id} failed: #{inspect(reason)}")
+        {:error, {:remove, reason}}
+
+      {:error, reason} ->
+        Logger.warning("Vagus.App.Steps: remove #{id} failed (tolerated): #{inspect(reason)}")
+        :ok
     end
   end
 
@@ -1102,8 +1112,9 @@ defmodule Vagus.App.Steps do
   # An uninstall deletes the app file before its data dir, so an interruption
   # leaves a dir no file names. The data dir is the marker (one stat, no
   # engine call on a boot with nothing left); its container, which a
-  # tolerated failed remove can also leave, is cleared first and strictly:
-  # a container still running would write into the dir being removed.
+  # tolerated failed remove can also leave, is stopped and removed first and
+  # strictly: a container still running would write into the dir being
+  # removed, and one left behind once the dir is gone is never retried.
   @spec remove_leftovers(String.t(), keyword()) :: :ok | :absent | {:error, term()}
   def remove_leftovers(slug, opts \\ []) do
     cond do
@@ -1114,7 +1125,7 @@ defmodule Vagus.App.Steps do
         :absent
 
       true ->
-        with :ok <- stop_and_remove_container(container_name(slug), opts, true),
+        with :ok <- stop_and_remove_container(container_name(slug), opts, :remove),
              do: remove_data_dir(slug, opts)
     end
   end

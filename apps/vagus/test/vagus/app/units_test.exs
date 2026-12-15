@@ -354,6 +354,7 @@ defmodule Vagus.App.UnitsTest do
         end
 
         File.rm_rf(root)
+        Vagus.Addon.Backend.Fake.clear_failures()
       end)
 
       Vagus.Addon.Backend.Fake.reset_calls()
@@ -393,6 +394,74 @@ defmodule Vagus.App.UnitsTest do
              )
 
       assert Units.retire("agent_memory") == :absent
+    end
+
+    # A container the engine could not stop may still write its data, and one
+    # it could not remove would be left with nothing to say it needs retrying.
+    # `:timeout` is also what a step that outlived its deadline reports.
+    for op <- [:stop, :remove], reason <- [:timeout, :unavailable] do
+      test "an installed one whose #{op} fails (#{reason}) keeps its file and data dir",
+           %{data_dir: data_dir} do
+        install_app(app_config("agent_memory", %{}), state: :started)
+        File.mkdir_p!(Path.join(data_dir, "pgdata"))
+        Vagus.Addon.Backend.Fake.fail(unquote(op), {:error, unquote(reason)})
+
+        capture_log(fn -> assert {:error, {:stop, _reason}} = Units.retire("agent_memory") end)
+
+        assert "agent_memory" in Vagus.App.slugs()
+        assert {:ok, _} = Vagus.App.File.read("agent_memory")
+        assert File.dir?(data_dir)
+
+        Vagus.Addon.Backend.Fake.clear_failures()
+        assert Units.retire("agent_memory") == :ok
+        refute "agent_memory" in Vagus.App.slugs()
+        refute File.exists?(data_dir)
+      end
+    end
+
+    test "a leftover whose container removal fails keeps its data dir", %{data_dir: data_dir} do
+      File.mkdir_p!(Path.join(data_dir, "pgdata"))
+      Vagus.Addon.Backend.Fake.fail(:remove, {:error, :timeout_engine})
+
+      capture_log(fn ->
+        assert {:error, {:remove, :timeout_engine}} = Units.retire("agent_memory")
+      end)
+
+      assert File.dir?(data_dir)
+
+      Vagus.Addon.Backend.Fake.clear_failures()
+      assert Units.retire("agent_memory") == :ok
+      refute File.exists?(data_dir)
+    end
+
+    test "a container the engine does not have counts as removed", %{data_dir: data_dir} do
+      install_app(app_config("agent_memory", %{}), state: :started)
+      File.mkdir_p!(data_dir)
+      Vagus.Addon.Backend.Fake.fail(:stop, {:error, :not_found})
+      Vagus.Addon.Backend.Fake.fail(:remove, {:error, :not_found})
+
+      assert Units.retire("agent_memory") == :ok
+      refute "agent_memory" in Vagus.App.slugs()
+      refute File.exists?(data_dir)
+
+      File.mkdir_p!(data_dir)
+      assert Units.retire("agent_memory") == :ok
+      refute File.exists?(data_dir)
+    end
+
+    # A user must be able to remove a broken app.
+    test "a user's uninstall still completes when the engine fails the stop and remove", %{
+      data_dir: data_dir
+    } do
+      install_app(app_config("agent_memory", %{}), state: :started)
+      File.mkdir_p!(data_dir)
+      Vagus.Addon.Backend.Fake.fail(:stop, {:error, :timeout_engine})
+      Vagus.Addon.Backend.Fake.fail(:remove, {:error, :timeout_engine})
+
+      capture_log(fn -> assert Vagus.App.uninstall("agent_memory") == :ok end)
+
+      refute "agent_memory" in Vagus.App.slugs()
+      refute File.exists?(data_dir)
     end
 
     test "nothing left is :absent and makes no engine call", %{data_dir: data_dir} do

@@ -136,13 +136,15 @@ defmodule Vagus.App.Units do
   end
 
   @doc """
-  For an app the firmware does not ship: the same operation a request's
-  uninstall runs, so its container and data dir go with its file. With the
-  file already gone, whatever an interrupted uninstall left is removed.
+  For an app the firmware does not ship: the operation a request's uninstall
+  runs, except that a container the engine fails to stop or remove keeps the
+  app's file, or with the file already gone its data dir, for the next boot
+  to retry. With the file gone, whatever an interrupted uninstall left is
+  removed.
   """
   @spec retire(String.t()) :: :ok | :absent | {:error, term()}
   def retire(slug) do
-    if slug in App.slugs(), do: App.uninstall(slug), else: Steps.remove_leftovers(slug)
+    if slug in App.slugs(), do: App.retire(slug), else: Steps.remove_leftovers(slug)
   end
 
   @doc """

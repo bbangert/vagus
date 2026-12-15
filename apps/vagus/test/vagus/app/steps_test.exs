@@ -492,7 +492,7 @@ defmodule Vagus.App.StepsTest do
     :persistent_term.put({FakeBackend, :pid}, self())
 
     on_exit(fn ->
-      for key <- [:state, :stop],
+      for key <- [:state, :stop, :remove],
           do: :persistent_term.erase({FakeBackend, key})
     end)
 
@@ -1130,6 +1130,33 @@ defmodule Vagus.App.StepsTest do
       end
     end
 
+    # A retirement deletes the app's only retry marker next, so a container
+    # left behind would never be removed; a restore's strict stop is not.
+    test "a strict remove fails on an engine error and passes an absent container", ctx do
+      retire = Map.put(input(ctx), :strict, :remove)
+
+      for failure <- [{:failed, :stop, "boom"}, :unavailable] do
+        :persistent_term.put({FakeBackend, :stop}, fn -> {:error, failure} end)
+        capture_log(fn -> assert {:error, ^failure} = Steps.run(:stop, retire) end)
+        refute_received {:remove, _id}
+      end
+
+      :persistent_term.erase({FakeBackend, :stop})
+      :persistent_term.put({FakeBackend, :remove}, {:error, :unavailable})
+
+      log =
+        capture_log(fn -> assert {:error, {:remove, :unavailable}} = Steps.run(:stop, retire) end)
+
+      assert log =~ "remove addon_test_app failed"
+
+      for tolerant <- [input(ctx), Map.put(input(ctx), :strict, true)] do
+        capture_log(fn -> assert {:ok, _fact} = Steps.run(:stop, tolerant) end)
+      end
+
+      :persistent_term.put({FakeBackend, :remove}, {:error, :not_found})
+      assert {:ok, _fact} = Steps.run(:stop, retire)
+    end
+
     test "pull pulls the arch-resolved image", ctx do
       assert {:ok, image} = Steps.run(:pull, Map.put(input(ctx), :arch, "amd64"))
       assert image == "homeassistant/amd64-addon-test:3"
@@ -1535,7 +1562,10 @@ defmodule Vagus.App.StepsTest do
     end
 
     @impl true
-    def remove(id, _opts \\ []), do: notify({:remove, id}) && :ok
+    def remove(id, _opts \\ []) do
+      notify({:remove, id})
+      :persistent_term.get({__MODULE__, :remove}, :ok)
+    end
 
     @impl true
     def remove_image(image, _opts \\ []), do: notify({:remove_image, image}) && :ok
