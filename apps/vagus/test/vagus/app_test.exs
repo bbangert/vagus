@@ -166,7 +166,7 @@ defmodule Vagus.AppTest do
       assert :ok = App.uninstall(slug)
     end
 
-    test "both agent apps are protected; only the orchestrator is refused a restore", %{
+    test "a protected app refuses requests; only the orchestrator is refused a restore", %{
       slug: slug
     } do
       memory = track(config(%{"backup" => "cold"}), state: :started)
@@ -181,7 +181,7 @@ defmodule Vagus.AppTest do
         assert App.update(app, []) == {:error, :not_in_store}
       end
 
-      # The memory DB's backup is how it is recovered.
+      # A restore is how any other protected app gets its data back.
       assert {:error, :protected} = App.restore(slug, "/nonexistent", nil, false)
       assert {:error, :bad_staging} = App.restore(memory, "/nonexistent", nil, false)
     end
