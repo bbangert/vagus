@@ -166,7 +166,7 @@ defmodule Vagus.AppTest do
       assert :ok = App.uninstall(slug)
     end
 
-    test "both agent apps are protected; only the orchestrator is refused a restore", %{
+    test "a protected app refuses requests; only the orchestrator is refused a restore", %{
       slug: slug
     } do
       memory = track(config(%{"backup" => "cold"}), state: :started)
@@ -181,7 +181,7 @@ defmodule Vagus.AppTest do
         assert App.update(app, []) == {:error, :not_in_store}
       end
 
-      # The memory DB's backup is how it is recovered.
+      # A restore is how any other protected app gets its data back.
       assert {:error, :protected} = App.restore(slug, "/nonexistent", nil, false)
       assert {:error, :bad_staging} = App.restore(memory, "/nonexistent", nil, false)
     end
@@ -536,21 +536,16 @@ defmodule Vagus.AppTest do
     end
 
     test "a protected app is updated" do
-      # Bridged, so its start ensures a network.
-      Vagus.Runtime.Engine.Fake.start_global()
       prev = Application.get_env(:vagus, :protected_apps)
-      Application.put_env(:vagus, :protected_apps, ["agent_memory"])
+      Application.put_env(:vagus, :protected_apps, ["agent_orchestrator"])
+      on_exit(fn -> Application.put_env(:vagus, :protected_apps, prev || []) end)
 
-      on_exit(fn ->
-        App.uninstall("agent_memory")
-        Application.put_env(:vagus, :protected_apps, prev || [])
-      end)
+      {:ok, builtin} = Vagus.App.Units.builtin_config("agent_orchestrator")
+      install_app(%{builtin | version: "0.0.9"}, state: :started)
 
-      {:ok, builtin} = Vagus.App.Units.builtin_config("agent_memory")
-      install_app(%{builtin | version: "pg16"}, state: :started)
-
-      assert {:ok, %{from: "pg16", to: "pg17"}} = App.update("agent_memory", [])
-      assert {:ok, %{config: %{version: "pg17"}, state: :started}} = app_info("agent_memory")
+      assert {:ok, %{from: "0.0.9", to: to}} = App.update("agent_orchestrator", [])
+      assert to == builtin.version
+      assert {:ok, %{config: %{version: ^to}, state: :started}} = app_info("agent_orchestrator")
     end
   end
 

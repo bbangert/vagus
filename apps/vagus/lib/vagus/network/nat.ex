@@ -54,7 +54,7 @@ defmodule Vagus.Network.Nat do
       host routing `172.30.32.0/23` via the board reaches no app directly.
     * on the agent flavor, a new connection entering `agentnet`
       (`Vagus.Network.Agentnet`) from any other interface is dropped, so
-      no `hassio` app reaches the memory DB.
+      no `hassio` app reaches the agents' workers.
 
   Traffic between containers, container egress and replies pass. The flag
   test is `ct status & dnat == 0`: `ct status != dnat` compares the whole
@@ -307,7 +307,7 @@ defmodule Vagus.Network.Nat do
   end
 
   # The baseline already drops every other interface into `agentnet`, but
-  # lets `hassio` route there: no `hassio` app may reach the memory DB. The
+  # lets `hassio` route there: no `hassio` app may reach the workers. The
   # host itself goes out through OUTPUT and is untouched. Intra-bridge
   # traffic is accepted first in case `br_netfilter` hands it to this hook,
   # where the baseline would drop it.

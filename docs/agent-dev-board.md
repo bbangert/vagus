@@ -224,81 +224,74 @@ a worker instead:
 
 ## Memory
 
-**D9, one board-local memory database.** All the board's containers share one
-Postgres, reachable only from the board, instead of per-container file mounts:
-a mount means picking which worker may see which file, and cannot search by
-meaning. The cost is one more app to protect and back up.
+**D9, one shared memory hub on the LAN, not a board-local database.** Every
+board's agents use one memory store, served by a hub on a host on the LAN.
+Agents need the network anyway (Claude's API), so a LAN dependency adds nothing
+the board did not already have, and what one board learns is then visible to all
+of them. The hub embeds, so recall is hybrid (meaning plus keywords); `remember`
+may return `embedded: false`, which is normal: the embedding is added a few
+seconds later. The cost: memory is down whenever the hub is, and the hub has no
+auth, so it is LAN-only. Memories are shared across boards and `recall` results
+do not say which board wrote them; journals, tasks and device notes are kept
+per board. `forget` only reaches memories written from the calling board.
 
-The `agent_memory` app runs `pgvector/pgvector:pg17` on `agentnet`, a private
-podman bridge (`172.30.40.0/24`, internal, no masquerade) at the static
-address `172.30.40.2:5432`, database `memory`, user `agent`. The port is not
-published. The image runs with `POSTGRES_HOST_AUTH_METHOD=trust` and
-`listen_addresses='*'`, so the real boundary is network reachability: the DB is
-reachable only from `agentnet` and from processes on the host network, which
-owns the bridge address `172.30.40.1`. Everything on the host network (the
-orchestrator, every worker, host-network apps such as ESPHome) connects as the
-`agent` superuser; bridged hassio apps and the LAN cannot reach it (internal
-bridge plus nft). This is an accepted consequence of D7 and D9. The app is
-protected like the orchestrator: stop, restart and uninstall are refused.
+Workers run on the host network by default and reach the memory server below
+through `172.30.40.1`. `agentnet` (`172.30.40.0/24`) is internal (no default
+route, no DNS, agentnet to LAN dropped), so a worker started with `--network
+agentnet` alone has no Claude API access and cannot run `claude -p`; that mode
+is only for containers that need nothing but the memory server.
 
-Workers run on the host network by default and reach the DB (and the memory
-server below) through `172.30.40.1`. `agentnet` is internal (no default route,
-no DNS, agentnet to LAN dropped), so a worker started with `--network agentnet`
-alone has no Claude API access and cannot run `claude -p`; that mode is only
-for containers that need nothing but the DB or the memory server.
+**D10, Vagus forwards, it does not store.** The memory tools are served by the
+hub; the optional native app `vagus_memory`, in Vagus's own supervision tree
+(agent flavor only), is a reverse proxy to it. The endpoint is MCP's Streamable
+HTTP transport at `http://172.30.40.1:8890/mcp` (host-network containers may use
+`http://127.0.0.1:8890/mcp`). There is no auth: the bind addresses (gateway and
+loopback), a peer check and an `Origin` check are the boundary. Tools: `remember(kind, scope, text,
+refs?)`, `recall(query, scope?, k?)`, `journal(task, entry)`,
+`device_note(device_id, text)`, `capture_register(path, meta)`, `forget(id,
+reason)`.
 
-**D10, one native memory server in Vagus.** The memory tools are served by an
-optional Elixir app, `vagus_memory`, in Vagus's own supervision tree (agent
-flavor only), with the pgvector container as the store. Why: no extra running
-apps, one embedder in RAM instead of one per worker, and no Python. It speaks
-MCP's Streamable HTTP transport at `http://172.30.40.1:8890/mcp` (host-network
-containers may use `http://127.0.0.1:8890/mcp`). There is no auth: the bind
-addresses (gateway and loopback) are the boundary, the same one that guards the
-DB. The server records `source_task` from the `X-Vagus-Task` header (fallback
-`?task=`). Tools: `remember(kind, scope, text, refs?)`, `recall(query, scope?,
-k?)`, `journal(task, entry)`, `device_note(device_id, text)`,
-`capture_register(path, meta)`, `forget(id, reason)`.
+What Vagus adds and does:
 
-`worker-config` registers it in each worker's `.claude.json`
+- `X-Vagus-Board` is the board's serial number
+  (`Nerves.Runtime.serial_number/0`), always overwritten, never taken from the
+  client. No call reaches the hub without one: a board with no serial number
+  answers 503, and the hub refuses a request without the header
+  (`missing_board`).
+- `X-Vagus-Task` is passed through from the client; failing that `?task=`,
+  failing that `peer:<ip>`. Any other `X-Vagus-*` header is dropped. A client
+  value is used only if it is 1 to 256 printable ASCII characters; otherwise
+  the next fallback applies.
+- POST and DELETE are forwarded; the response is streamed back, not buffered.
+- 503 when `hub_url` is unset or the board has no serial number; 502 when the
+  hub is unreachable (3 s connect timeout, 30 s response timeout). Both carry a
+  JSON-RPC error body. There is no local fallback.
+
+Free text is redacted for credentials at the hub, and a name, scope, task,
+device id or capture path that looks like one is refused (`secret_rejected`).
+
+`worker-config` registers the endpoint in each worker's `.claude.json`
 (`mcpServers.vagus-memory` as `{"type": "http", "url": ..., "headers":
 {"X-Vagus-Task": "<task>"}}`) and writes the usage rule into the worker's
 config-dir `CLAUDE.md`; the orchestrator's entrypoint does the same for itself.
-The embedding model runs inside Vagus; nothing leaves the board. The engine is
-decided separately.
 
-Schema v1:
+**Setting the hub.** The address is the `hub_url` option of `vagus_memory`,
+with no default, so a freshly flashed board answers 503 until it is set:
 
-- `schema_version(version, model, dims)`: the embedding dims are learned from
-  the model on first connect
-- `memories(id, kind, scope, text, refs jsonb, embedding vector(dims), tsv,
-  source_task, created_at, superseded_by)`: `forget` sets `superseded_by`
-  instead of deleting
-- `tasks(id, name unique, started_at, finished_at, summary)`
-- `journal(id, task_id, at, entry)`: per-task running entries
-- `devices(id text, notes, updated_at)`: facts per device id
-- `captures(id, path, task_id, meta jsonb, created_at)`
+```sh
+POST /addons/vagus_memory/options
+{"options": {"hub_url": "http://<hub>:4001/memory/mcp"}}
+```
 
-**Backup.** Cold: Vagus stops the app, tars PGDATA and restarts it, so the
-database is unavailable for a few seconds. A file copy of a running cluster
-would not be consistent, which is why it is not taken live. A memory call
-during that window can fail; the next one succeeds. A snapshot is refused past
-the 256 MiB a restore can inflate in memory, so a cluster beyond about 240 MiB
-(WAL included) needs a restore streamed to disk before it can be backed up: a
-follow-up.
+The option is read on every request, so a change applies to the next call with
+no restart. `{"options": null}` clears it. A stored value that is not an http(s)
+URL with a host, that carries credentials (`user:password@`), or that points
+back at this endpoint, also answers 503. Logs and error bodies show the URL
+without credentials or query.
 
-**Off-board copy.** Backups default to `/data/backup`, the same `/data` the
-database lives on. The memory survives container churn, reboots and Vagus
-restarts as is; to survive the loss of `/data` itself, download the backup off
-the board (`GET /backups/<slug>/download`).
-
-**Restore.** The memory app can be restored through the API (only the
-orchestrator cannot be): `POST /backups/<backup-slug>/restore/partial` with
-`{"addons": ["agent_memory"]}`.
-
-**By hand.** From the orchestrator: call the MCP tools, `vagus eval
-'Vagus.Memory.recall("<query>")'` over dist, or `psql
-postgresql://agent@172.30.40.2/memory` for raw queries. Never store
-credentials in it, and never drop or truncate its tables.
+**Upgrade.** A board that was running the earlier local store has its installed
+`agent_memory` app and its data removed on upgrade. Existing memories are not
+migrated, and backups no longer contain agent memory.
 
 ## SSH key handout
 

@@ -85,12 +85,6 @@ defmodule Vagus.MixProject do
       {:fresh, path: "../../vendor/fresh"},
       {:jason, "~> 1.4"},
 
-      # The agent flavor's memory server (`Vagus.Memory`) talks to the
-      # board's Postgres + pgvector app directly; no Ecto. `pgvector` adds
-      # the `vector` Postgrex extension.
-      {:postgrex, "~> 0.22"},
-      {:pgvector, "~> 0.4"},
-
       # Pure-Elixir MQTT 5.0 client/server/codec behind the native MQTT
       # broker app (`Vagus.Mqtt.Broker`), the default MQTT provider, and
       # `Vagus.Power`'s client. Pinned to the minor: its broker defaults move

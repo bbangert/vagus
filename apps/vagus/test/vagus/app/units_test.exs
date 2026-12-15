@@ -25,6 +25,7 @@ defmodule Vagus.App.UnitsTest do
     ensure: 1,
     in_flight?: 0,
     install_default: 1,
+    retire: 1,
     follow_firmware: 1,
     builtin_native?: 1,
     native?: 1,
@@ -271,33 +272,12 @@ defmodule Vagus.App.UnitsTest do
       assert config.host_dbus == Vagus.Bluetooth.daemons_present?()
     end
 
-    test "the agent memory parses as a cold-backup bridged container app" do
-      assert {:ok, config} = Units.builtin_config("agent_memory")
-
-      assert %{
-               slug: "agent_memory",
-               image: "docker.io/pgvector/pgvector",
-               version: "pg17",
-               backend: :container,
-               startup: "application",
-               boot: "auto",
-               init: false,
-               host_network: false,
-               backup: "cold",
-               watchdog: "tcp://[HOST]:5432",
-               arch: ["aarch64"],
-               ports: %{}
-             } = config
-
-      assert Vagus.App.Steps.build_spec(config, arch: "aarch64").image ==
-               "docker.io/pgvector/pgvector:pg17"
+    test "the memory server is native only where the allowlist names it" do
+      assert {:ok, %{slug: "vagus_memory", backend: :native, boot: "auto", version: "2.0.0"}} =
+               Units.builtin_config("vagus_memory")
 
       refute Units.builtin_native?("agent_memory")
-    end
-
-    test "the memory server is native only where the allowlist names it" do
-      assert {:ok, %{slug: "vagus_memory", backend: :native, boot: "auto", version: "1.0.0"}} =
-               Units.builtin_config("vagus_memory")
+      assert Units.builtin_config("agent_memory") == {:error, :no_builtin}
 
       refute Units.builtin_native?("vagus_memory")
 
@@ -318,23 +298,14 @@ defmodule Vagus.App.UnitsTest do
   describe "installing the agent apps" do
     setup do
       prev = Application.get_env(:vagus, :protected_apps)
-      prev_memory = Application.get_env(:vagus, :memory_app)
       prev_backend = Application.get_env(:vagus, :addon_backend)
-      # The memory app is bridged, so its start ensures agentnet.
-      Vagus.Runtime.Engine.Fake.start_global()
       Application.put_env(:vagus, :addon_backend, Vagus.Addon.Backend.Fake)
-      Application.put_env(:vagus, :protected_apps, ["agent_orchestrator", "agent_memory"])
-      Application.put_env(:vagus, :memory_app, "agent_memory")
+      Application.put_env(:vagus, :protected_apps, ["agent_orchestrator"])
 
       on_exit(fn ->
         forget_app("agent_orchestrator")
-        forget_app("agent_memory")
 
-        for {key, value} <- [
-              protected_apps: prev,
-              memory_app: prev_memory,
-              addon_backend: prev_backend
-            ] do
+        for {key, value} <- [protected_apps: prev, addon_backend: prev_backend] do
           if value,
             do: Application.put_env(:vagus, key, value),
             else: Application.delete_env(:vagus, key)
@@ -342,29 +313,190 @@ defmodule Vagus.App.UnitsTest do
       end)
     end
 
-    test "records each booting and revived after a crash, which no request then changes" do
-      for slug <- ["agent_orchestrator", "agent_memory"] do
-        assert Units.install_default(slug) == :installed
-        assert {:ok, %{boot: "auto", watchdog: true, wanted: :started}} = app_info(slug)
+    test "records the orchestrator booting and revived after a crash, which no request then changes" do
+      slug = "agent_orchestrator"
+      assert Units.install_default(slug) == :installed
+      assert {:ok, %{boot: "auto", watchdog: true, wanted: :started}} = app_info(slug)
 
-        assert {:error, :protected} = Vagus.App.set(slug, watchdog: false)
-        assert {:error, :protected} = Vagus.App.set(slug, boot: "manual")
-        assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
+      assert {:error, :protected} = Vagus.App.set(slug, watchdog: false)
+      assert {:error, :protected} = Vagus.App.set(slug, boot: "manual")
+      assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
 
-        {:ok, saved} = Vagus.App.File.read(slug)
-        data = Vagus.App.Policy.init_data(slug, saved)
-        assert Vagus.App.Policy.restart?(data, false)
-      end
+      {:ok, saved} = Vagus.App.File.read(slug)
+      data = Vagus.App.Policy.init_data(slug, saved)
+      assert Vagus.App.Policy.restart?(data, false)
     end
 
     test "one already installed without its protected settings gets them back" do
-      for slug <- ["agent_orchestrator", "agent_memory"] do
-        {:ok, config} = Units.builtin_config(slug)
-        install_app(config, boot: "manual", watchdog: false)
+      slug = "agent_orchestrator"
+      {:ok, config} = Units.builtin_config(slug)
+      install_app(config, boot: "manual", watchdog: false)
 
-        assert Units.install_default(slug) == :present
-        assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
+      assert Units.install_default(slug) == :present
+      assert {:ok, %{boot: "auto", watchdog: true}} = app_info(slug)
+    end
+  end
+
+  describe "retiring an app" do
+    setup do
+      prev_backend = Application.fetch_env(:vagus, :addon_backend)
+      prev_root = Application.fetch_env(:vagus, :addon_data_root)
+      root = Path.join(System.tmp_dir!(), "units-retire-#{System.unique_integer([:positive])}")
+      Application.put_env(:vagus, :addon_backend, Vagus.Addon.Backend.Fake)
+      Application.put_env(:vagus, :addon_data_root, root)
+
+      on_exit(fn ->
+        for {key, prev} <- [addon_backend: prev_backend, addon_data_root: prev_root] do
+          case prev do
+            {:ok, value} -> Application.put_env(:vagus, key, value)
+            :error -> Application.delete_env(:vagus, key)
+          end
+        end
+
+        File.rm_rf(root)
+        Vagus.Addon.Backend.Fake.clear_failures()
+      end)
+
+      Vagus.Addon.Backend.Fake.reset_calls()
+      %{data_dir: Path.join([root, "addons", "data", "agent_memory"])}
+    end
+
+    test "an installed one goes: its container, its file and its data dir", %{data_dir: data_dir} do
+      install_app(app_config("agent_memory", %{"backup" => "cold"}), state: :started)
+      File.mkdir_p!(Path.join(data_dir, "pgdata"))
+      File.write!(Path.join([data_dir, "pgdata", "PG_VERSION"]), "17")
+
+      assert Units.retire("agent_memory") == :ok
+
+      refute "agent_memory" in Vagus.App.slugs()
+      assert Vagus.App.File.read("agent_memory") == :error
+      refute File.exists?(data_dir)
+
+      calls = Vagus.Addon.Backend.Fake.calls_for("addon_agent_memory")
+      assert {:stop, "addon_agent_memory"} in calls
+      assert {:remove, "addon_agent_memory"} in calls
+
+      assert Units.retire("agent_memory") == :absent
+    end
+
+    test "an interrupted uninstall's data dir and container go once its file is gone", %{
+      data_dir: data_dir
+    } do
+      File.mkdir_p!(Path.join(data_dir, "pgdata"))
+      refute "agent_memory" in Vagus.App.slugs()
+
+      assert Units.retire("agent_memory") == :ok
+
+      refute File.exists?(data_dir)
+
+      assert {:remove, "addon_agent_memory"} in Vagus.Addon.Backend.Fake.calls_for(
+               "addon_agent_memory"
+             )
+
+      assert Units.retire("agent_memory") == :absent
+    end
+
+    # A container the engine could not stop may still write its data, and one
+    # it could not remove would be left with nothing to say it needs retrying.
+    # `:timeout` is also what a step that outlived its deadline reports.
+    for op <- [:stop, :remove], reason <- [:timeout, :unavailable] do
+      test "an installed one whose #{op} fails (#{reason}) keeps its file and data dir",
+           %{data_dir: data_dir} do
+        install_app(app_config("agent_memory", %{}), state: :started)
+        File.mkdir_p!(Path.join(data_dir, "pgdata"))
+        Vagus.Addon.Backend.Fake.fail(unquote(op), {:error, unquote(reason)})
+
+        capture_log(fn -> assert {:error, {:stop, _reason}} = Units.retire("agent_memory") end)
+
+        assert "agent_memory" in Vagus.App.slugs()
+        assert {:ok, _} = Vagus.App.File.read("agent_memory")
+        assert File.dir?(data_dir)
+
+        Vagus.Addon.Backend.Fake.clear_failures()
+        assert Units.retire("agent_memory") == :ok
+        refute "agent_memory" in Vagus.App.slugs()
+        refute File.exists?(data_dir)
       end
+    end
+
+    test "a leftover whose container removal fails keeps its data dir", %{data_dir: data_dir} do
+      File.mkdir_p!(Path.join(data_dir, "pgdata"))
+      Vagus.Addon.Backend.Fake.fail(:remove, {:error, :timeout_engine})
+
+      capture_log(fn ->
+        assert {:error, {:remove, :timeout_engine}} = Units.retire("agent_memory")
+      end)
+
+      assert File.dir?(data_dir)
+
+      Vagus.Addon.Backend.Fake.clear_failures()
+      assert Units.retire("agent_memory") == :ok
+      refute File.exists?(data_dir)
+    end
+
+    test "a container the engine does not have counts as removed", %{data_dir: data_dir} do
+      install_app(app_config("agent_memory", %{}), state: :started)
+      File.mkdir_p!(data_dir)
+      Vagus.Addon.Backend.Fake.fail(:stop, {:error, :not_found})
+      Vagus.Addon.Backend.Fake.fail(:remove, {:error, :not_found})
+
+      assert Units.retire("agent_memory") == :ok
+      refute "agent_memory" in Vagus.App.slugs()
+      refute File.exists?(data_dir)
+
+      File.mkdir_p!(data_dir)
+      assert Units.retire("agent_memory") == :ok
+      refute File.exists?(data_dir)
+    end
+
+    # A user must be able to remove a broken app.
+    test "a user's uninstall still completes when the engine fails the stop and remove", %{
+      data_dir: data_dir
+    } do
+      install_app(app_config("agent_memory", %{}), state: :started)
+      File.mkdir_p!(data_dir)
+      Vagus.Addon.Backend.Fake.fail(:stop, {:error, :timeout_engine})
+      Vagus.Addon.Backend.Fake.fail(:remove, {:error, :timeout_engine})
+
+      capture_log(fn -> assert Vagus.App.uninstall("agent_memory") == :ok end)
+
+      refute "agent_memory" in Vagus.App.slugs()
+      refute File.exists?(data_dir)
+    end
+
+    test "nothing left is :absent and makes no engine call", %{data_dir: data_dir} do
+      assert Units.retire("agent_memory") == :absent
+      assert Vagus.Addon.Backend.Fake.calls_for("addon_agent_memory") == []
+      refute File.exists?(data_dir)
+    end
+
+    test "a failed cleanup is an error and leaves the dir for the next call", %{
+      data_dir: data_dir
+    } do
+      parent = Path.dirname(data_dir)
+      File.mkdir_p!(Path.join(data_dir, "pgdata"))
+      File.chmod!(parent, 0o500)
+      on_exit(fn -> File.chmod(parent, 0o700) end)
+
+      # root ignores the mode, so the removal would succeed.
+      if match?({:error, _}, File.touch(Path.join(parent, ".probe"))) do
+        capture_log(fn ->
+          assert {:error, {:remove_data_dir, _reason}} = Units.retire("agent_memory")
+        end)
+
+        assert File.dir?(data_dir)
+        File.chmod!(parent, 0o700)
+        assert Units.retire("agent_memory") == :ok
+        refute File.exists?(data_dir)
+      end
+    end
+
+    test "an unsafe slug is refused, not removed" do
+      capture_log(fn ->
+        assert {:error, {:invalid_slug, "../x"}} = Units.retire("../x")
+      end)
+
+      assert Vagus.Addon.Backend.Fake.calls() == []
     end
   end
 

@@ -17,7 +17,7 @@ defmodule Vagus.App.Steps do
   alias Vagus.DSP
   alias Vagus.Ingress.Panels
   alias Vagus.Network
-  alias Vagus.Network.{Agentnet, Nat}
+  alias Vagus.Network.Nat
   alias Vagus.Runtime.{Engine, Host}
 
   @default_backend Vagus.Addon.Backend.Container
@@ -148,7 +148,7 @@ defmodule Vagus.App.Steps do
     :ok = stop_refused_native(input, id)
     was_running = match?({:ok, :running}, backend(opts).state(id))
 
-    with :ok <- stop_and_remove_container(id, opts, input[:strict] == true),
+    with :ok <- stop_and_remove_container(id, opts, input[:strict]),
          do: {:ok, %{was_running: was_running}}
   end
 
@@ -482,11 +482,7 @@ defmodule Vagus.App.Steps do
   defp hook_result({:error, _reason} = error), do: error
 
   defp bridge_ip(%Config{host_network: true}, _container), do: nil
-  # The memory app's address is on agentnet; it is what its watchdog dials.
-  defp bridge_ip(config, container) do
-    network = if Vagus.App.memory_app?(config.slug), do: Agentnet.name(), else: Network.name()
-    (container.ips || %{})[network]
-  end
+  defp bridge_ip(_config, container), do: (container.ips || %{})[Network.name()]
 
   defp pick_port(_directory, _probe, _rand, 0), do: {:error, :no_free_port}
 
@@ -604,57 +600,6 @@ defmodule Vagus.App.Steps do
       devicetree: config.devicetree,
       platform: platform(arch)
     }
-    |> memory_spec(config, data_root)
-  end
-
-  # The memory DB sits alone at a fixed address on the internal `agentnet`
-  # (`Vagus.Network.Agentnet`), where the Supervisor and its DNS are out of
-  # reach, so neither they nor the Supervisor token are handed to it.
-  #
-  # The cluster gets its own bind at the image's PGDATA rather than a
-  # subdir of `/data`: the entrypoint drops to uid 999, which cannot
-  # traverse the root-owned 0700 `/data`, while it chowns its own PGDATA
-  # mount itself. The bind also takes the place of the image's anonymous
-  # VOLUME, which would leak a volume per create. It is a subdir of the data
-  # dir, so the app's cold backup copies it, and initdb finds it empty on a
-  # fresh install (`ensure_mount_sources/1` makes it).
-  #
-  # No host `/dev` bind: the DB uses no host device, and podman's private
-  # `/dev` has the `/dev/fd` the entrypoint's process substitution needs
-  # (its `--tmpfs /dev/shm` stays).
-  #
-  # Config has no `environment` key, so the env lives here. Trust auth: the
-  # only routes to the DB are the internal bridge and the host.
-  defp memory_spec(spec, %Config{slug: slug}, data_root) do
-    if Vagus.App.memory_app?(slug) do
-      pgdata = %{
-        source: Path.join(data_dir(data_root, slug), "pgdata"),
-        target: "/var/lib/postgresql/data",
-        read_only: false,
-        propagation: nil
-      }
-
-      %{
-        spec
-        | network_name: Agentnet.name(),
-          ip: Agentnet.memory_ip(),
-          dns: [],
-          dns_search: [],
-          dns_options: [],
-          extra_hosts: %{},
-          env:
-            spec.env
-            |> Map.drop(["SUPERVISOR_TOKEN", "HASSIO_TOKEN"])
-            |> Map.merge(%{
-              "POSTGRES_HOST_AUTH_METHOD" => "trust",
-              "POSTGRES_DB" => "memory",
-              "POSTGRES_USER" => "agent"
-            }),
-          mounts: Enum.reject(spec.mounts, &(&1.target == "/dev")) ++ [pgdata]
-      }
-    else
-      spec
-    end
   end
 
   defp backend(opts), do: Keyword.get(opts, :backend, default_backend())
@@ -688,20 +633,7 @@ defmodule Vagus.App.Steps do
   # attach, so don't stand the bridge up on their account. A declared
   # `native` outside the allowlist is a container (`put_backend/2`).
   defp maybe_ensure_network(config, opts) do
-    cond do
-      native?(config) -> :ok
-      Vagus.App.memory_app?(config.slug) -> ensure_agentnet(opts)
-      true -> ensure_network(opts)
-    end
-  end
-
-  # Forced on: the memory app is installed only on the agent flavor, and a
-  # missing network is the failure to surface, not a no-op.
-  defp ensure_agentnet(opts) do
-    case Agentnet.ensure(Keyword.put(engine_opts(opts), :agentnet, true)) do
-      :ok -> :ok
-      {:error, reason} -> {:error, {:network, reason}}
-    end
+    if native?(config), do: :ok, else: ensure_network(opts)
   end
 
   defp ensure_network(opts) do
@@ -728,17 +660,8 @@ defmodule Vagus.App.Steps do
   # allowlist that declares `native` still runs as a container
   # (`put_backend/2`).
   defp ensure_isolation(config, opts) do
-    cond do
-      native?(config) -> :ok
-      Vagus.App.memory_app?(config.slug) -> nat_loaded(force_agentnet_rule(opts))
-      true -> nat_loaded(opts)
-    end
+    if native?(config), do: :ok, else: nat_loaded(opts)
   end
-
-  # As `ensure_agentnet/1` forces the bridge on, a table this start loads
-  # carries the rule that keeps `hassio` out of it.
-  defp force_agentnet_rule(opts),
-    do: Keyword.update(opts, :nat_opts, [agentnet: true], &Keyword.put(&1, :agentnet, true))
 
   defp nat_loaded(opts) do
     case Nat.ensure_loaded(Keyword.get(opts, :nat_opts, [])) do
@@ -1109,16 +1032,26 @@ defmodule Vagus.App.Steps do
 
   # An absent or stopped container is success; otherwise a failing daemon must
   # not keep a stop from completing, unless the stop is strict. A failed
-  # remove leaves the container stopped, so it is tolerated either way.
-  defp stop_and_remove_container(id, opts, strict?) do
-    with :ok <- stop_container(id, opts, strict?) do
-      with {:error, reason} <- backend(opts).remove(id, opts),
-           do:
-             Logger.warning(
-               "Vagus.App.Steps: remove #{id} failed (tolerated): #{inspect(reason)}"
-             )
+  # remove leaves the container stopped, so it is tolerated unless `:remove`
+  # asks for it too: a retirement deletes the file and data dir that are its
+  # only retry marker, and a container left behind would never be retried.
+  defp stop_and_remove_container(id, opts, strict) do
+    with :ok <- stop_container(id, opts, strict in [true, :remove]),
+         do: remove_container(id, opts, strict == :remove)
+  end
 
-      :ok
+  defp remove_container(id, opts, strict?) do
+    case backend(opts).remove(id, opts) do
+      result when result in [:ok, {:error, :not_found}] ->
+        :ok
+
+      {:error, reason} when strict? ->
+        Logger.error("Vagus.App.Steps: remove #{id} failed: #{inspect(reason)}")
+        {:error, {:remove, reason}}
+
+      {:error, reason} ->
+        Logger.warning("Vagus.App.Steps: remove #{id} failed (tolerated): #{inspect(reason)}")
+        :ok
     end
   end
 
@@ -1176,11 +1109,37 @@ defmodule Vagus.App.Steps do
     ArgumentError -> :error
   end
 
+  # An uninstall deletes the app file before its data dir, so an interruption
+  # leaves a dir no file names. The data dir is the marker (one stat, no
+  # engine call on a boot with nothing left); its container, which a
+  # tolerated failed remove can also leave, is stopped and removed first and
+  # strictly: a container still running would write into the dir being
+  # removed, and one left behind once the dir is gone is never retried.
+  @spec remove_leftovers(String.t(), keyword()) :: :ok | :absent | {:error, term()}
+  def remove_leftovers(slug, opts \\ []) do
+    cond do
+      not Config.valid_slug?(slug) ->
+        {:error, {:invalid_slug, slug}}
+
+      not data_dir_present?(slug, opts) ->
+        :absent
+
+      true ->
+        with :ok <- stop_and_remove_container(container_name(slug), opts, :remove),
+             do: remove_data_dir(slug, opts)
+    end
+  end
+
+  # path is internal/config-derived, not request input
+  # sobelow_skip ["Traversal.FileModule"]
+  defp data_dir_present?(slug, opts),
+    do: match?({:ok, _}, File.lstat(data_dir(data_root(opts), slug)))
+
   # path is internal/config-derived, not request input
   # sobelow_skip ["Traversal.FileModule"]
   defp remove_data_dir(slug, opts) do
     if Config.valid_slug?(slug) do
-      case File.rm_rf(Path.join([data_root(opts), "addons", "data", slug])) do
+      case File.rm_rf(data_dir(data_root(opts), slug)) do
         {:ok, _removed} -> :ok
         {:error, reason, path} -> data_dir_failure(slug, path, reason)
       end

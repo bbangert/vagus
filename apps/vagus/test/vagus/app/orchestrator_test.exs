@@ -27,6 +27,7 @@ defmodule Vagus.App.OrchestratorTest do
         slugs: fn -> Agent.get(apps, &Enum.map(&1, fn a -> a.config.slug end)) end,
         list: fn -> Agent.get(apps, & &1) end,
         install_default: fn _slug -> :present end,
+        retire: fn _slug -> :absent end,
         builtin_native?: &(&1 == "core_mqtt"),
         native?: & &1.native,
         boot_start: fn slug, _running? -> report.(:boot_start, slug) end,
@@ -1018,6 +1019,107 @@ defmodule Vagus.App.OrchestratorTest do
 
       assert install_at > Enum.find_index(messages, &(&1 == {:gate, :dist}))
       assert install_at > Enum.find_index(messages, &(&1 == {:gate, :api}))
+    end
+  end
+
+  describe "a retired app" do
+    defp retire(test_pid, result),
+      do: fn slug -> send(test_pid, {:retire, slug}) && result end
+
+    for agent? <- [true, false] do
+      test "is uninstalled after the api gate, before any stage, and logged (agent? #{agent?})" do
+        apps = [app("svc", "services")]
+        agent? = unquote(agent?)
+
+        log =
+          capture_log(fn ->
+            start_orchestrator(apps, %{agent?: fn -> agent? end, retire: retire(self(), :ok)},
+              retired_apps: ["agent_memory", "old_tool"]
+            )
+
+            messages = collect_until(:complete)
+
+            # A missing message would be nil, and nil sorts after every integer.
+            at = fn message ->
+              index = Enum.find_index(messages, &(&1 == message))
+              assert is_integer(index), "never saw #{inspect(message)}"
+              index
+            end
+
+            assert at.({:gate, :engine}) < at.({:gate, :api})
+            assert at.({:gate, :api}) < at.({:retire, "agent_memory"})
+            assert at.({:retire, "agent_memory"}) < at.({:retire, "old_tool"})
+            assert at.({:retire, "old_tool"}) < at.({:boot_start, "svc"})
+          end)
+
+        assert log =~ "Boot: retired app agent_memory uninstalled"
+        assert log =~ "Boot: retired app old_tool uninstalled"
+      end
+    end
+
+    test "that is not installed is passed over without a word" do
+      log =
+        capture_log(fn ->
+          start_orchestrator([], %{agent?: fn -> true end, retire: retire(self(), :absent)},
+            retired_apps: ["agent_memory"]
+          )
+
+          assert {:retire, "agent_memory"} in collect_until(:complete)
+        end)
+
+      refute log =~ "retired app"
+    end
+
+    test "whose uninstall fails, raises or outlasts its budget does not hold up the boot" do
+      test_pid = self()
+
+      retire = fn
+        "fails" -> send(test_pid, {:retire, "fails"}) && {:error, :busy}
+        "raises" -> send(test_pid, {:retire, "raises"}) && raise("engine gone")
+        "hangs" -> blocking(test_pid, {:retire, "hangs"}).()
+      end
+
+      log =
+        capture_log(fn ->
+          name =
+            start_orchestrator(
+              [app("app", "application")],
+              %{agent?: fn -> true end, retire: retire},
+              retired_apps: ["fails", "raises", "hangs"],
+              stage_timeout: 200
+            )
+
+          messages = collect_until(:complete)
+          assert {:boot_start, "app"} in messages
+          await_boot(name)
+          assert Orchestrator.complete?(name)
+        end)
+
+      assert log =~
+               "Boot: retired app fails not uninstalled ({:error, :busy}); the next boot retries"
+
+      assert log =~ "Boot: retired app raises not uninstalled"
+      assert log =~ "Boot: retired app hangs not uninstalled ({:error, :timeout})"
+    end
+
+    test "whose uninstall is killed is logged, and the boot goes on" do
+      retire = fn _slug -> Process.exit(self(), :kill) end
+
+      log =
+        capture_log(fn ->
+          name =
+            start_orchestrator(
+              [app("app", "application")],
+              %{agent?: fn -> true end, retire: retire},
+              retired_apps: ["killed"]
+            )
+
+          assert {:boot_start, "app"} in collect_until(:complete)
+          await_boot(name)
+          assert Orchestrator.complete?(name)
+        end)
+
+      assert log =~ "Boot: retired app killed not uninstalled ({:error, {:exit, :killed}})"
     end
   end
 

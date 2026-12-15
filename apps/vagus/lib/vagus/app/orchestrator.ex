@@ -28,7 +28,10 @@ defmodule Vagus.App.Orchestrator do
        the session exported when its stage comes. A gate answering
        `{:fatal, reason}` halts the boot there, logged, and so does `dist`
        running out of tries: the flavor is no use without it. A halted boot
-       starts nothing more, and sends no `startup: complete`;
+       starts nothing more, and sends no `startup: complete`. After `api`,
+       each installed one of `retired_apps` (apps the firmware does not
+       ship) is uninstalled, container and data dir included; one that fails
+       is logged and tried again next boot;
     4. the stages, each awaited up to its budget, then carried past:
 
        | config `startup`      | stage         |
@@ -108,6 +111,7 @@ defmodule Vagus.App.Orchestrator do
           gate: :engine,
           gate: :network,
           gate: :api,
+          retire: :apps,
           install: :container
         ] ++ @stages
   # After :tree so Vagus is up, before :native so patched modules are in place
@@ -120,6 +124,7 @@ defmodule Vagus.App.Orchestrator do
                 gate: :network,
                 gate: :dist,
                 gate: :api,
+                retire: :apps,
                 install: :container
               ] ++ @stages
 
@@ -129,6 +134,7 @@ defmodule Vagus.App.Orchestrator do
   @defaults [
     boot: false,
     default_apps: [],
+    retired_apps: [],
     gate_tries: 60,
     gate_interval: 5_000,
     tree_interval: 250,
@@ -446,6 +452,29 @@ defmodule Vagus.App.Orchestrator do
     if name == :engine, do: listing(cfg), else: running
   end
 
+  # After the engine gate, so the container goes with the app; after the API
+  # gate, so a slow uninstall does not hold the API back; before the stages:
+  # with its builtin spec gone, a retired app would start as an ordinary
+  # bridged app.
+  defp step({:retire, :apps}, running, cfg) do
+    Enum.each(cfg.retired_apps, fn slug ->
+      case run_bounded(fn -> cfg.units.retire.(slug) end, cfg.stage_timeout) do
+        :ok ->
+          Logger.info("Boot: retired app #{slug} uninstalled")
+
+        :absent ->
+          :ok
+
+        failure ->
+          Logger.warning(
+            "Boot: retired app #{slug} not uninstalled (#{inspect(failure)}); the next boot retries"
+          )
+      end
+    end)
+
+    running
+  end
+
   # Not awaited: the pull can take minutes, and nothing after it needs the
   # app. A shutdown does not wait on it either. An app mid-install has no
   # saved file, so the stop does not list it and its pull runs on beside the
@@ -541,6 +570,8 @@ defmodule Vagus.App.Orchestrator do
 
     case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
       {:ok, result} -> result
+      # Killed from outside, which `spawn_unit/1`'s catch cannot see.
+      {:exit, reason} -> {:error, {:exit, reason}}
       nil -> {:error, :timeout}
     end
   end
