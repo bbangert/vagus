@@ -35,8 +35,8 @@ if flavor == :agent_dev_board do
   # installed one, which runs only natively.
   config :vagus, :native_addon_slugs, ["core_mqtt", "vagus", "vagus_memory"]
 
-  # `agent_memory`, the board-local memory DB, is retired with its data: the
-  # memory now lives on the hub, and nothing imports the old store.
+  # `agent_memory`, a board-local memory DB, goes with its data: nothing
+  # imports it into the hub.
   config :vagus, Vagus.App.Orchestrator,
     default_apps: ["core_mqtt", "vagus_memory", "agent_orchestrator"],
     retired_apps: ["agent_memory"]

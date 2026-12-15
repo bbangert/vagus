@@ -28,10 +28,10 @@ defmodule Vagus.App.Orchestrator do
        the session exported when its stage comes. A gate answering
        `{:fatal, reason}` halts the boot there, logged, and so does `dist`
        running out of tries: the flavor is no use without it. A halted boot
-       starts nothing more, and sends no `startup: complete`. Right after
-       `engine`, each of `retired_apps` (apps the firmware no longer ships)
-       that is installed is uninstalled, container and data dir included;
-       one that fails is logged and tried again next boot;
+       starts nothing more, and sends no `startup: complete`. After `api`,
+       each installed one of `retired_apps` (apps the firmware does not
+       ship) is uninstalled, container and data dir included; one that fails
+       is logged and tried again next boot;
     4. the stages, each awaited up to its budget, then carried past:
 
        | config `startup`      | stage         |
@@ -109,9 +109,9 @@ defmodule Vagus.App.Orchestrator do
           gate: :tree,
           stage: :native,
           gate: :engine,
-          retire: :apps,
           gate: :network,
           gate: :api,
+          retire: :apps,
           install: :container
         ] ++ @stages
   # After :tree so Vagus is up, before :native so patched modules are in place
@@ -121,10 +121,10 @@ defmodule Vagus.App.Orchestrator do
                 gate: :patches,
                 stage: :native,
                 gate: :engine,
-                retire: :apps,
                 gate: :network,
                 gate: :dist,
                 gate: :api,
+                retire: :apps,
                 install: :container
               ] ++ @stages
 
@@ -452,9 +452,10 @@ defmodule Vagus.App.Orchestrator do
     if name == :engine, do: listing(cfg), else: running
   end
 
-  # After the engine gate, so the container goes with the app, and before the
-  # stages: with its builtin spec gone, a retired app would start as an
-  # ordinary bridged app.
+  # After the engine gate, so the container goes with the app; after the API
+  # gate, so a slow uninstall does not hold the API back; before the stages:
+  # with its builtin spec gone, a retired app would start as an ordinary
+  # bridged app.
   defp step({:retire, :apps}, running, cfg) do
     Enum.each(cfg.retired_apps, fn slug ->
       case run_bounded(fn -> cfg.units.retire.(slug) end, cfg.stage_timeout) do
@@ -569,6 +570,8 @@ defmodule Vagus.App.Orchestrator do
 
     case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
       {:ok, result} -> result
+      # Killed from outside, which `spawn_unit/1`'s catch cannot see.
+      {:exit, reason} -> {:error, {:exit, reason}}
       nil -> {:error, :timeout}
     end
   end

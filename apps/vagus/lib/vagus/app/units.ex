@@ -136,9 +136,8 @@ defmodule Vagus.App.Units do
   end
 
   @doc """
-  Uninstalls an app the firmware no longer ships, through the same operation
-  a request's uninstall runs: its container, file and data dir go. `:absent`
-  when it is not installed.
+  For an app the firmware does not ship: the same operation a request's
+  uninstall runs, so its container and data dir go with its file.
   """
   @spec retire(String.t()) :: :ok | :absent | {:error, term()}
   def retire(slug), do: if(slug in App.slugs(), do: App.uninstall(slug), else: :absent)
