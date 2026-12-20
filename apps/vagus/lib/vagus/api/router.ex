@@ -1507,8 +1507,10 @@ defmodule Vagus.API.Router do
   post "/supervisor/options" do
     case validate_supervisor_options(conn.body_params) do
       {:ok, persisted} ->
-        :ok = SupervisorOptions.put(persisted)
-        Envelope.send_ok(conn, %{})
+        case SupervisorOptions.put(persisted) do
+          :ok -> Envelope.send_ok(conn, %{})
+          {:error, _reason} -> Envelope.send_error(conn, "the options could not be saved", 500)
+        end
 
       {:error, message} ->
         Envelope.send_error(conn, message, 400)

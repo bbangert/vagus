@@ -224,6 +224,53 @@ defmodule Vagus.API.SupervisorOptionsTest do
     end
   end
 
+  describe "a write that fails" do
+    # A directory squatting on the temp name fails the write for root too.
+    defp block_writes(path) do
+      File.mkdir_p!(path <> ".tmp")
+      on_exit(fn -> File.rm_rf(path <> ".tmp") end)
+    end
+
+    defp put_quietly(store, fields) do
+      {result, _log} = ExUnit.CaptureLog.with_log(fn -> SupervisorOptions.put(fields, store) end)
+      result
+    end
+
+    test "is reported and the old options stay in force", %{path: path} do
+      store = start_store(path)
+      assert :ok = SupervisorOptions.put(%{"timezone" => "UTC"}, store)
+      block_writes(path)
+
+      fields = %{
+        "timezone" => "Europe/Amsterdam",
+        "feature_flags" => %{"app_drop_net_raw" => false}
+      }
+
+      assert {:error, _reason} = put_quietly(store, fields)
+
+      assert SupervisorOptions.get(store).timezone == "UTC"
+      assert SupervisorOptions.feature_flags(store)["app_drop_net_raw"] == true
+    end
+
+    test "is logged", %{path: path} do
+      store = start_store(path)
+      block_writes(path)
+
+      {_result, log} =
+        ExUnit.CaptureLog.with_log(fn -> SupervisorOptions.put(%{"timezone" => "UTC"}, store) end)
+
+      assert log =~ "failed to persist"
+    end
+
+    test "an options path whose parent is a regular file is an error, not a crash", %{path: path} do
+      File.write!(path, "")
+      store = start_store(Path.join(path, "nested.json"))
+
+      assert {:error, _reason} = put_quietly(store, %{"timezone" => "UTC"})
+      assert SupervisorOptions.get(store).timezone == nil
+    end
+  end
+
   describe "feature flags" do
     @app_flags ~w(app_drop_net_raw app_reduced_capabilities)
     @v2_flags ~w(supervisor_v2_api supervisor_websocket_v2_api)

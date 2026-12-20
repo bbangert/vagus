@@ -960,10 +960,10 @@ defmodule Vagus.Addon.Store do
   end
 
   # Writes `sources` (the raw persisted source-string list) to `path` as JSON,
-  # from inside the mutation `handle_call`s — the same shape
-  # `Vagus.API.SupervisorOptions.put/2` uses. A failed write is logged, not
-  # raised: losing one repository change to a flash write error must not take
-  # the process that serves `GET /store` down with it.
+  # from inside the mutation `handle_call`s. A failed write is logged, not
+  # raised (unlike `Vagus.API.SupervisorOptions.put/2`, which reports it):
+  # losing one repository change to a flash write error must not take the
+  # process that serves `GET /store` down with it.
   #
   # `path` is the compile/config-time store-repositories path, not request
   # input.

@@ -44,6 +44,25 @@ defmodule Vagus.API.RouterSupervisorOptionsTest do
   defp get_supervisor_info, do: conn(:get, "/supervisor/info") |> authed() |> call()
   defp get_info, do: conn(:get, "/info") |> authed() |> call()
 
+  describe "a save that fails" do
+    test "answers 500 and GET keeps reporting the old value" do
+      assert post_options(%{"timezone" => "UTC"}).status == 200
+
+      # A directory on the temp name fails the write even as root.
+      tmp = Application.fetch_env!(:vagus, :supervisor_options_path) <> ".tmp"
+      File.mkdir_p!(tmp)
+      on_exit(fn -> File.rm_rf(tmp) end)
+
+      conn =
+        ExUnit.CaptureLog.with_log(fn -> post_options(%{"timezone" => "Europe/Amsterdam"}) end)
+        |> elem(0)
+
+      assert conn.status == 500
+      assert json_body(conn)["message"] == "the options could not be saved"
+      assert json_body(get_supervisor_info())["data"]["timezone"] == "UTC"
+    end
+  end
+
   describe "persisted fields: save via POST, read back via GET (E5)" do
     test "timezone round-trips through /supervisor/info and /info" do
       conn = post_options(%{"timezone" => "Europe/Amsterdam"})

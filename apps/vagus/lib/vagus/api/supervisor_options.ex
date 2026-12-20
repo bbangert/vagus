@@ -112,9 +112,13 @@ defmodule Vagus.API.SupervisorOptions do
   "unknown/unhandled keys are silently dropped here" contract
   `Vagus.Core.TokenStore.put_options/2` follows (the caller,
   `Vagus.API.Router`, has already validated shape/type before this is
-  called, but this store does not trust that alone). Always succeeds.
+  called, but this store does not trust that alone).
+
+  Returns `{:error, reason}` when the file cannot be written; the in-memory
+  options stay as they were, so what `get/1` reports never gets ahead of what
+  a restart would load.
   """
-  @spec put(options(), GenServer.server()) :: :ok
+  @spec put(options(), GenServer.server()) :: :ok | {:error, term()}
   def put(fields, server \\ __MODULE__) when is_map(fields) do
     GenServer.call(server, {:put, fields})
   end
@@ -161,8 +165,10 @@ defmodule Vagus.API.SupervisorOptions do
       |> Map.merge(accepted)
       |> then(&if flags == %{}, do: &1, else: Map.put(&1, "feature_flags", flags))
 
-    persist(state.path, new_options)
-    {:reply, :ok, %{state | options: new_options}}
+    case persist(state.path, new_options) do
+      :ok -> {:reply, :ok, %{state | options: new_options}}
+      {:error, _reason} = error -> {:reply, error, state}
+    end
   end
 
   defp new_installation, do: %{"feature_flags" => Map.new(@app_feature_flags, &{&1, true})}
@@ -254,17 +260,17 @@ defmodule Vagus.API.SupervisorOptions do
   # `path` is the compile/config-time options-store path, not request input.
   # sobelow_skip ["Traversal.FileModule"]
   defp persist(path, options) do
-    :ok = File.mkdir_p(Path.dirname(path))
-
-    case replace(path, Jason.encode!(options)) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- replace(path, Jason.encode!(options)) do
+      :ok
+    else
+      {:error, reason} = error ->
         Logger.error(
           "Vagus.API.SupervisorOptions: failed to persist #{path} (#{inspect(reason)}) — " <>
             "options change was not written to disk"
         )
+
+        error
     end
   end
 
