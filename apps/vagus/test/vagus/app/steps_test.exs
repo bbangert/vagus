@@ -297,59 +297,6 @@ defmodule Vagus.App.StepsTest do
       assert Map.take(unset.env, Map.keys(dist_env)) == %{}
     end
 
-    test "the memory app sits alone at .2 on agentnet, with its env; no other app does" do
-      prev = Application.get_env(:vagus, :memory_app)
-
-      on_exit(fn ->
-        if prev,
-          do: Application.put_env(:vagus, :memory_app, prev),
-          else: Application.delete_env(:vagus, :memory_app)
-      end)
-
-      spec = fn slug ->
-        {:ok, config} = Config.parse(%{mosquitto_raw() | "slug" => slug})
-        Steps.build_spec(config, access_token: "t", arch: "amd64", data_root: "/d")
-      end
-
-      Application.put_env(:vagus, :memory_app, "agent_memory")
-      memory = spec.("agent_memory")
-
-      assert %{network: :hassio, network_name: "agentnet", ip: "172.30.40.2"} = memory
-      assert %{dns: [], dns_search: [], dns_options: [], extra_hosts: %{}} = memory
-
-      assert %{source: "/d/addons/data/agent_memory"} =
-               Enum.find(memory.mounts, &(&1.target == "/data"))
-
-      assert %{source: "/d/addons/data/agent_memory/pgdata", read_only: false} =
-               Enum.find(memory.mounts, &(&1.target == "/var/lib/postgresql/data"))
-
-      assert Map.take(memory.env, ["POSTGRES_HOST_AUTH_METHOD", "POSTGRES_DB", "POSTGRES_USER"]) ==
-               %{
-                 "POSTGRES_HOST_AUTH_METHOD" => "trust",
-                 "POSTGRES_DB" => "memory",
-                 "POSTGRES_USER" => "agent"
-               }
-
-      refute Enum.any?(memory.mounts, &(&1.target == "/dev"))
-      assert memory.tmpfs == %{"/dev/shm" => ""}
-      refute Map.has_key?(memory.env, "PGDATA")
-      refute Map.has_key?(memory.env, "SUPERVISOR_TOKEN")
-      refute Map.has_key?(memory.env, "HASSIO_TOKEN")
-
-      for slug <- ["core_mosquitto", "agent_orchestrator"] do
-        other = spec.(slug)
-        assert %{network_name: "hassio", ip: nil, dns: ["172.30.32.3"]} = other
-        assert other.extra_hosts["supervisor"] == "172.30.32.2"
-        assert other.env["SUPERVISOR_TOKEN"] == "t"
-        refute Map.has_key?(other.env, "POSTGRES_HOST_AUTH_METHOD")
-        refute Enum.any?(other.mounts, &(&1.target == "/var/lib/postgresql/data"))
-        assert Enum.any?(other.mounts, &(&1.target == "/dev"))
-      end
-
-      Application.put_env(:vagus, :memory_app, nil)
-      assert %{network_name: "hassio", ip: nil} = spec.("agent_memory")
-    end
-
     test "host_network add-on: NetworkMode host, no ports, its own hostname", %{} do
       s = Steps.build_spec(host_config(%{}), access_token: "t", arch: "amd64")
       assert s.network == :host
@@ -570,7 +517,7 @@ defmodule Vagus.App.StepsTest do
     :persistent_term.put({FakeBackend, :pid}, self())
 
     on_exit(fn ->
-      for key <- [:state, :stop],
+      for key <- [:state, :stop, :remove],
           do: :persistent_term.erase({FakeBackend, key})
     end)
 
@@ -697,47 +644,6 @@ defmodule Vagus.App.StepsTest do
 
       assert {:ok, %{ip: nil, healthcheck: false}} =
                Steps.run(:start, input(ctx, %{engine_opts: engine_opts}))
-    end
-
-    test "the memory app's start ensures agentnet and its rule, makes pgdata, and reports its address",
-         ctx do
-      prev = Application.get_env(:vagus, :memory_app)
-      Application.put_env(:vagus, :memory_app, "agent_memory")
-
-      on_exit(fn ->
-        if prev,
-          do: Application.put_env(:vagus, :memory_app, prev),
-          else: Application.delete_env(:vagus, :memory_app)
-      end)
-
-      memory = test_config(%{"host_network" => false, "slug" => "agent_memory", "map" => []})
-      {fake, engine_opts} = engine(%{"fake-id" => [ips: %{"agentnet" => "172.30.40.2"}]})
-      {nat_opts, _answer} = nat(ctx)
-      test = self()
-
-      # The file is gone once the load answers, so it is read here.
-      cmd = fn "nft", ["-f", path] ->
-        send(test, {:nft_text, File.read!(path)})
-        {"", 0}
-      end
-
-      input =
-        input(ctx, %{
-          slug: "agent_memory",
-          config: memory,
-          engine_opts: engine_opts,
-          nat_opts: Keyword.put(nat_opts, :cmd, cmd)
-        })
-
-      assert {:ok, %{ip: "172.30.40.2"}} = Steps.run(:start, input)
-
-      assert [{:ensure_network, [%{name: "agentnet", internal: true}]}] =
-               Enum.filter(Fake.calls(fake), &match?({:ensure_network, _}, &1))
-
-      assert_received {:create, %{network_name: "agentnet", ip: "172.30.40.2"}}
-      assert_received {:nft_text, text}
-      assert text =~ ~s(oifname "agentnet" iifname != "agentnet" ct state new drop)
-      assert File.dir?(Path.join([ctx.data_root, "addons", "data", "agent_memory", "pgdata"]))
     end
 
     test "a bridged app is refused until the forward filter loads, then starts", ctx do
@@ -1249,6 +1155,33 @@ defmodule Vagus.App.StepsTest do
       end
     end
 
+    # A retirement deletes the app's only retry marker next, so a container
+    # left behind would never be removed; a restore's strict stop is not.
+    test "a strict remove fails on an engine error and passes an absent container", ctx do
+      retire = Map.put(input(ctx), :strict, :remove)
+
+      for failure <- [{:failed, :stop, "boom"}, :unavailable] do
+        :persistent_term.put({FakeBackend, :stop}, fn -> {:error, failure} end)
+        capture_log(fn -> assert {:error, ^failure} = Steps.run(:stop, retire) end)
+        refute_received {:remove, _id}
+      end
+
+      :persistent_term.erase({FakeBackend, :stop})
+      :persistent_term.put({FakeBackend, :remove}, {:error, :unavailable})
+
+      log =
+        capture_log(fn -> assert {:error, {:remove, :unavailable}} = Steps.run(:stop, retire) end)
+
+      assert log =~ "remove addon_test_app failed"
+
+      for tolerant <- [input(ctx), Map.put(input(ctx), :strict, true)] do
+        capture_log(fn -> assert {:ok, _fact} = Steps.run(:stop, tolerant) end)
+      end
+
+      :persistent_term.put({FakeBackend, :remove}, {:error, :not_found})
+      assert {:ok, _fact} = Steps.run(:stop, retire)
+    end
+
     test "pull pulls the arch-resolved image", ctx do
       assert {:ok, image} = Steps.run(:pull, Map.put(input(ctx), :arch, "amd64"))
       assert image == "homeassistant/amd64-addon-test:3"
@@ -1433,21 +1366,26 @@ defmodule Vagus.App.StepsTest do
     end
 
     # A name too long for the filesystem fails for root too, unlike a mode.
-    test "a data dir it cannot remove is the step's error; the path is only logged", ctx do
-      File.mkdir_p!(ctx.data_root)
-      root = Path.join(ctx.data_root, String.duplicate("x", 300))
-      parent = Path.join([root, "addons", "data"])
-      data_dir = Path.join(parent, "test_app")
+    # Names on disk are bytes (a restore writes back what the backup held),
+    # and a log line that is not UTF-8 is dropped by the formatter.
+    for {label, name} <- [{"", "x"}, {", even one that is not UTF-8", <<0xE9>>}] do
+      test "a data dir it cannot remove is the step's error; the path is only logged#{label}",
+           ctx do
+        File.mkdir_p!(ctx.data_root)
+        root = Path.join(ctx.data_root, String.duplicate("x", 299) <> unquote(name))
+        parent = Path.join([root, "addons", "data"])
+        data_dir = Path.join(parent, "test_app")
 
-      input =
-        input(ctx, %{data_root: root, staging_dir: Path.join(parent, ".restore-test_app-1")})
+        input =
+          input(ctx, %{data_root: root, staging_dir: Path.join(parent, ".restore-test_app-1")})
 
-      log =
-        capture_log(fn ->
-          assert {:error, {:remove_data_dir, :enametoolong}} = Steps.run(:swap_data, input)
-        end)
+        log =
+          capture_log(fn ->
+            assert {:error, {:remove_data_dir, :enametoolong}} = Steps.run(:swap_data, input)
+          end)
 
-      assert log =~ data_dir
+        assert log =~ inspect(data_dir, binaries: :as_strings)
+      end
     end
   end
 
@@ -1649,7 +1587,10 @@ defmodule Vagus.App.StepsTest do
     end
 
     @impl true
-    def remove(id, _opts \\ []), do: notify({:remove, id}) && :ok
+    def remove(id, _opts \\ []) do
+      notify({:remove, id})
+      :persistent_term.get({__MODULE__, :remove}, :ok)
+    end
 
     @impl true
     def remove_image(image, _opts \\ []), do: notify({:remove_image, image}) && :ok

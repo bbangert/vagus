@@ -23,21 +23,23 @@ flavor =
 config :vagus, :flavor, flavor
 
 # The agent-dev-board never runs Core; `:first_boot_provision` stays on so
-# /data still expands. The memory DB and its server precede the orchestrator
-# that uses them. The Orchestrator's keyword list deep-merges, so
-# `default_apps` replaces config/target.exs's list and keeps its `boot`.
+# /data still expands. The memory server precedes the orchestrator that
+# uses it. The Orchestrator's keyword list deep-merges, so `default_apps`
+# replaces config/target.exs's list and keeps its `boot`.
 if flavor == :agent_dev_board do
   config :vagus, core_watchdog: false, provision_core: false
   config :vagus, :orchestrator_app, "agent_orchestrator"
-  config :vagus, :memory_app, "agent_memory"
-  config :vagus, :protected_apps, ["agent_orchestrator", "agent_memory", "vagus_memory"]
+  config :vagus, :protected_apps, ["agent_orchestrator", "vagus_memory"]
   # The panel is an ingress app for Core's UI, so this flavor does not
   # install it, but a board converted from the stock flavor keeps its
   # installed one, which runs only natively.
   config :vagus, :native_addon_slugs, ["core_mqtt", "vagus", "vagus_memory"]
 
+  # `agent_memory`, a board-local memory DB, goes with its data: nothing
+  # imports it into the hub.
   config :vagus, Vagus.App.Orchestrator,
-    default_apps: ["core_mqtt", "agent_memory", "vagus_memory", "agent_orchestrator"]
+    default_apps: ["core_mqtt", "vagus_memory", "agent_orchestrator"],
+    retired_apps: ["agent_memory"]
 
   # No Core admin panel to hand the SSH access key out through, so
   # `Vagus.SSHAccess.Handout` serves it until an operator drops it.

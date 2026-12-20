@@ -109,6 +109,28 @@ defmodule Vagus.ResubscribeTest do
     assert_receive :retry, 1_500
   end
 
+  test "a given send_after arms every retry, start's and retry's included" do
+    test = self()
+
+    send_after = fn dest, msg, ms ->
+      send(test, {:armed, dest, msg, ms})
+      make_ref()
+    end
+
+    name = unique_name()
+    assert Resubscribe.start(name, &Server.subscribe/1, :retry, true, send_after) == nil
+    assert_receive {:armed, ^test, :retry, 1_000}
+
+    assert Resubscribe.retry(name, &Server.subscribe/1, :retry, send_after) == nil
+    assert_receive {:armed, ^test, :retry, 1_000}
+
+    assert Resubscribe.down(name, :retry, send_after) == nil
+    assert_receive {:armed, ^test, :retry, 1_000}
+
+    # Nothing went through a real timer.
+    refute_receive :retry, 1_200
+  end
+
   test "a dead pid is never retried" do
     pid = spawn(fn -> :ok end)
     ref = Process.monitor(pid)

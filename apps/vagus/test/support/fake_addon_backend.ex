@@ -73,6 +73,17 @@ defmodule Vagus.Addon.Backend.Fake do
     :ok
   end
 
+  @doc "Makes every later `op` answer `reply` until `clear_failures/0`."
+  @spec fail(:stop | :remove, term()) :: :ok
+  def fail(op, reply) when op in [:stop, :remove],
+    do: :persistent_term.put({__MODULE__, op}, reply)
+
+  @spec clear_failures() :: :ok
+  def clear_failures do
+    for op <- [:stop, :remove], do: :persistent_term.erase({__MODULE__, op})
+    :ok
+  end
+
   @impl true
   def pull(spec) do
     record({:pull, spec_id(spec)})
@@ -95,13 +106,13 @@ defmodule Vagus.Addon.Backend.Fake do
   @impl true
   def stop(id, _opts \\ []) do
     record({:stop, id})
-    :ok
+    :persistent_term.get({__MODULE__, :stop}, :ok)
   end
 
   @impl true
   def remove(id, _opts \\ []) do
     record({:remove, id})
-    :ok
+    :persistent_term.get({__MODULE__, :remove}, :ok)
   end
 
   @impl true

@@ -919,6 +919,8 @@ defmodule Vagus.App.PolicyTest do
         {:restart, %{},
          [{:stop, nil}, {:port?, nil}, {:ensure_image, nil}, {:mint_token, nil}, {:start, nil}]},
         {:uninstall, %{}, [{:stop, nil}, {:delete_file, nil}, {:remove_app, nil}]},
+        {:uninstall, %{retire: true},
+         [{:stop, :retire}, {:delete_file, nil}, {:remove_app, nil}]},
         {:halt, %{}, [{:halt_stop, nil}]},
         {:restore, %{start?: false}, [{:stop, :strict}, {:swap_data, nil}, {:set_options, nil}]},
         {:restore, %{start?: true},
@@ -1596,6 +1598,33 @@ defmodule Vagus.App.PolicyTest do
       assert {:keys, [{:ingress_token, Policy.hash("it")}], []} in effects
       assert {:reply, {:error, {:delete_file, :eacces}}} in effects
       assert List.last(effects) == :idle
+      refute Enum.any?(effects, &match?({:step, _}, &1))
+    end
+
+    test "retire: the stop and the remove are strict, a refused app's included" do
+      data = running(%{token_hash: "h", discovery: %{"u1" => %{uuid: "u1"}}})
+      {data, effects} = begin(:uninstall, %{retire: true}, data)
+      assert {:keys, [], [{:token, "h"}, {:dns, "app-one"}, {:discovery, "u1"}]} = hd(effects)
+      assert %{wanted: :stopped, discovery: %{}} = data
+      assert List.last(effects) == {:step, {:stop, :retire}}
+      assert Policy.task_input({:stop, :retire}, data).strict == :remove
+
+      assert %{refused: true, strict: :remove} =
+               Policy.task_input({:stop, :retire}, %{data | refused: true})
+    end
+
+    # The file is what tells the next boot to try again.
+    test "retire: an engine error on the stop keeps the file and the app" do
+      data = running(%{config: app_config(%{"ingress" => true}), ingress_token: "it"})
+      {data, _} = begin(:uninstall, %{retire: true}, data)
+      {data, effects} = step(data, {:error, {:remove, :unavailable}})
+
+      refute data.gone
+      assert data.container_id == nil
+      assert {:keys, [{:ingress_token, Policy.hash("it")}], []} in effects
+      assert {:reply, {:error, {:stop, {:remove, :unavailable}}}} in effects
+      assert List.last(effects) == :idle
+      refute :delete_file in effects
       refute Enum.any?(effects, &match?({:step, _}, &1))
     end
 

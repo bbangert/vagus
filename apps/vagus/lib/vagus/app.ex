@@ -374,6 +374,18 @@ defmodule Vagus.App do
       else: unprotected(slug, fn -> command(slug, :uninstall, %{}) end)
   end
 
+  @doc """
+  Boot's uninstall of an app the firmware no longer ships. Its file and data
+  dir go only once its container is stopped and removed; otherwise it stays
+  installed for the next boot to retry.
+  """
+  @spec retire(String.t()) :: :ok | {:error, term()}
+  def retire(slug) do
+    if Config.reserved_slug?(slug),
+      do: {:error, :system_app},
+      else: unprotected(slug, fn -> command(slug, :uninstall, %{retire: true}) end)
+  end
+
   @doc "The agent flavor's orchestrator app, which holds the board's agent login and makes its workers."
   @spec orchestrator?(String.t() | nil) :: boolean()
   def orchestrator?(slug) do
@@ -381,16 +393,9 @@ defmodule Vagus.App do
     orchestrator != nil and slug == orchestrator
   end
 
-  @doc "The agent flavor's memory DB app, on the internal `agentnet` (`Vagus.Network.Agentnet`)."
-  @spec memory_app?(String.t() | nil) :: boolean()
-  def memory_app?(slug) do
-    memory = Application.get_env(:vagus, :memory_app)
-    memory != nil and slug == memory
-  end
-
   @doc """
   The agent flavor's own apps (`:protected_apps`: the orchestrator and its
-  memory DB), and Vagus's own admin panel. A request may not stop, restart
+  memory server), and Vagus's own admin panel. A request may not stop, restart
   or uninstall one, nor change its `boot` or `watchdog`: from inside the
   board that is the agent cutting off its own control or memory, and for
   the panel, the operator's way to the device's SSH key. `update/2` stays allowed, since
@@ -399,8 +404,7 @@ defmodule Vagus.App do
 
   `restore/5` is refused for the orchestrator, as it would overwrite the
   live login under it, and for the panel, whose backed-up `wanted` could
-  leave it stopped across reboots; the memory DB's backup is how it is
-  recovered.
+  leave it stopped across reboots.
   """
   @spec protected?(String.t() | nil) :: boolean()
   def protected?(slug),

@@ -1,7 +1,7 @@
 defmodule Vagus.MixProject do
   use Mix.Project
 
-  @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green]
+  @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green, :recomputer_rk3576]
 
   def project do
     [
@@ -85,12 +85,6 @@ defmodule Vagus.MixProject do
       {:fresh, path: "../../vendor/fresh"},
       {:jason, "~> 1.4"},
 
-      # The agent flavor's memory server (`Vagus.Memory`) talks to the
-      # board's Postgres + pgvector app directly; no Ecto. `pgvector` adds
-      # the `vector` Postgrex extension.
-      {:postgrex, "~> 0.22"},
-      {:pgvector, "~> 0.4"},
-
       # Pure-Elixir MQTT 5.0 client/server/codec behind the native MQTT
       # broker app (`Vagus.Mqtt.Broker`), the default MQTT provider, and
       # `Vagus.Power`'s client. Pinned to the minor: its broker defaults move
@@ -99,12 +93,13 @@ defmodule Vagus.MixProject do
       {:mqttx, "~> 0.13.0"},
 
       # Parses add-on `config.yaml` in the store (P2-T3). yamerl-backed;
-      # pulled into all targets since the store runs on-device.
-      {:yaml_elixir, "~> 2.11"},
+      # pulled into all targets since the store runs on-device. >= 2.13 caps
+      # alias expansion (GHSA-598v-rvxm-fcp8); store YAML is untrusted.
+      {:yaml_elixir, "~> 2.13"},
 
       # Allow Nerves.Runtime on host to support development, testing and CI.
       # See config/host.exs for usage.
-      {:nerves_runtime, "~> 0.13.12"},
+      {:nerves_runtime, "~> 0.13.14"},
 
       # Vagus.Diagnostics.ring_grep/2 reads the RingLogger buffer directly
       # (RingLogger.get/2), not just via vagus_platform's backend config.
@@ -118,7 +113,7 @@ defmodule Vagus.MixProject do
       # compile on :host for the router/updater tests — its fwup/reboot
       # side effects all sit behind injectable seams (:devpath_fn,
       # :reboot_fn, ...), so nothing hardware touches the host build.
-      {:nerves_github_updater, "~> 0.3.0"},
+      {:nerves_github_updater, "~> 0.3.2"},
 
       # Build-time only (`runtime: false`), never in a release: the globally
       # installed nerves_bootstrap archive (needed by vagus_platform's
@@ -157,15 +152,6 @@ defmodule Vagus.MixProject do
       # (bbangert/improv#2).
       {:improv, "~> 0.2.0"},
 
-      # bluez's compile-time macro dep, overridden as a git checkout pinned
-      # to its release tag: the hex package's mix.exs derives its version
-      # from `git describe --always --tags` at compile time, and a hex dep
-      # dir isn't a git repo — describe walks up into THIS repo, which has
-      # no tags, yielding a bare sha that Mix rejects as a Version. A git
-      # checkout at the tag makes describe answer "0.5.4" deterministically
-      # (locally and in CI).
-      {:typedstruct, github: "saleyn/typedstruct", tag: "0.5.4", override: true, runtime: false},
-
       # Vagus.Provisioner and Vagus.Runtime.Host read vintage_net properties
       # directly (compile-time `Mix.target()` branching keeps those
       # references out of the :host build — vintage_net itself is only ever
@@ -183,12 +169,12 @@ defmodule Vagus.MixProject do
       # though this app is Plug/Bandit, not Phoenix.
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false, targets: :host},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false, targets: :host},
-      {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false, targets: :host},
+      {:sobelow, "~> 0.19", only: [:dev, :test], runtime: false, targets: :host},
       # Whole-program OTP/supervision analysis over the compiled beams
       # (`mix argus`). Fetches its prebuilt FlowLog engines on first run; run
       # as its own CI job rather than a compiler so an unavailable engine
       # never breaks `mix compile`.
-      {:argus_beam, "~> 0.20", only: [:dev, :test], runtime: false, targets: :host}
+      {:argus_beam, "~> 0.26", only: [:dev, :test], runtime: false, targets: :host}
     ]
   end
 end

@@ -6,7 +6,8 @@ name: release
 # build has uploaded. These assets are what `Vagus.OS.Updater`
 # (nerves_github_updater) feeds on — asset names are
 # `vagus_<target>.fw` and MUST stay in sync with its `:asset_matcher`. The
-# `agent-dev-board` flavor (dragon_q6a, rubik_pi3, rock_4d, ha_green) ships as
+# `agent-dev-board` flavor (dragon_q6a, rubik_pi3, rock_4d, ha_green,
+# recomputer_rk3576) ships as
 # `vagus_<target>-agent.fw`; the updater matches that suffix only when
 # running the flavor, so a stock board never picks the agent asset and vice
 # versa.
@@ -35,8 +36,8 @@ permissions:
 
 env:
   # Must track .mise.toml (same pairing as ci.yml).
-  OTP_VERSION: "29.1.2"
-  ELIXIR_VERSION: "1.20.2-otp-29"
+  OTP_VERSION: "29.2"
+  ELIXIR_VERSION: "1.20.5-otp-29"
   MIX_ENV: prod
   # Pinned because this archive decides whether prebuilt artifacts are
   # downloaded at all, and it used to float while OTP and Elixir beside it were
@@ -49,8 +50,8 @@ env:
   # artifact checksum is computed from the checked-out source, so these two
   # must be the same ref. Bump when the systems cut a new release.
   # Every target in the build matrix needs its prebuilt artifact in that
-  # release (ha_green first appears in v0.10.0).
-  SYSTEM_RELEASE_TAG: v0.10.4
+  # release (recomputer_rk3576 first appears in v0.11.0).
+  SYSTEM_RELEASE_TAG: v0.14.0
   NERVES_DL_DIR: /home/runner/.nerves/dl
   GH_TOKEN: ${{ github.token }}
   # A public image bakes no operator SSH keys; boards hand out their device
@@ -89,6 +90,7 @@ jobs:
           - target: rubik_pi3
           - target: rock_4d
           - target: ha_green
+          - target: recomputer_rk3576
           - target: dragon_q6a
             flavor: agent-dev-board
           - target: rubik_pi3
@@ -97,17 +99,19 @@ jobs:
             flavor: agent-dev-board
           - target: ha_green
             flavor: agent-dev-board
+          - target: recomputer_rk3576
+            flavor: agent-dev-board
     defaults:
       run:
         working-directory: vagus
     steps:
       # The umbrella's system deps are path deps at ../../../nerves_system_vagus
       # (relative to apps/vagus_platform), i.e. a SIBLING of the vagus checkout.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: vagus
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: bbangert/nerves_system_vagus
           ref: ${{ env.SYSTEM_RELEASE_TAG }}
@@ -132,10 +136,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libmnl-dev squashfs-tools
           curl -fsSL -o /tmp/fwup.deb \
-            https://github.com/fwup-home/fwup/releases/download/v1.15.0/fwup_1.15.0_amd64.deb
+            https://github.com/fwup-home/fwup/releases/download/v1.17.2/fwup_1.17.2_amd64.deb
           sudo dpkg -i /tmp/fwup.deb
 
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}

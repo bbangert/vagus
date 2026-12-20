@@ -450,10 +450,10 @@ defmodule Vagus.API.AddonLifecycleRouterTest do
     setup do
       config = fixture_config("agent_orchestrator")
       install_app(config, state: :started)
-      install_app(fixture_config("agent_memory"), state: :started)
+      install_app(fixture_config("vagus_memory"), state: :started)
 
       prev = Application.get_env(:vagus, :protected_apps)
-      Application.put_env(:vagus, :protected_apps, ["agent_orchestrator", "agent_memory"])
+      Application.put_env(:vagus, :protected_apps, ["agent_orchestrator", "vagus_memory"])
 
       on_exit(fn ->
         if prev,
@@ -465,7 +465,7 @@ defmodule Vagus.API.AddonLifecycleRouterTest do
     end
 
     test "stop, restart and uninstall are 400 protected and leave each running" do
-      for slug <- ["agent_orchestrator", "agent_memory"],
+      for slug <- ["agent_orchestrator", "vagus_memory"],
           action <- ["stop", "restart", "uninstall"] do
         conn = supervisor_call(:post, "/addons/#{slug}/#{action}")
         assert conn.status == 400
@@ -473,7 +473,7 @@ defmodule Vagus.API.AddonLifecycleRouterTest do
       end
 
       assert {:ok, %{state: :started}} = app_info("agent_orchestrator")
-      assert {:ok, %{state: :started}} = app_info("agent_memory")
+      assert {:ok, %{state: :started}} = app_info("vagus_memory")
     end
 
     test "its own token saying `self` is refused the same" do
@@ -487,7 +487,7 @@ defmodule Vagus.API.AddonLifecycleRouterTest do
     end
 
     test "boot or watchdog in an options body is 400 and nothing in it is applied" do
-      for slug <- ["agent_orchestrator", "agent_memory"],
+      for slug <- ["agent_orchestrator", "vagus_memory"],
           body <- [%{"boot" => "manual"}, %{"watchdog" => true}] do
         conn =
           supervisor_call(
@@ -538,7 +538,7 @@ defmodule Vagus.API.AddonLifecycleRouterTest do
     test "with the key unset the same apps stop" do
       Application.delete_env(:vagus, :protected_apps)
 
-      for slug <- ["agent_orchestrator", "agent_memory"] do
+      for slug <- ["agent_orchestrator", "vagus_memory"] do
         assert supervisor_call(:post, "/addons/#{slug}/stop").status == 200
         assert {:ok, %{state: :stopped}} = app_info(slug)
       end

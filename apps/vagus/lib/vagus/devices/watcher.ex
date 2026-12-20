@@ -78,7 +78,8 @@ defmodule Vagus.Devices.Watcher do
         table: table,
         devices_opts: Keyword.take(opts, [:sysfs_root, :dev_root]),
         settle_ms: Keyword.get(opts, :settle_ms, @settle_ms),
-        # Test seam: lets a test decide when a settle fires.
+        # Test seam: lets a test decide when a settle (or a re-subscribe
+        # retry) fires.
         send_after: Keyword.get(opts, :send_after, &Process.send_after/3),
         table_ref: nil,
         known: %{},
@@ -93,7 +94,7 @@ defmodule Vagus.Devices.Watcher do
 
       # Subscribe before reading, so a plug between the two is a uevent we
       # get rather than a device we never hear about.
-      ref = Resubscribe.start(table, &subscribe_table/1, :resubscribe, true)
+      ref = Resubscribe.start(table, &subscribe_table/1, :resubscribe, true, state.send_after)
       {:ok, %{state | table_ref: ref, known: inventory(state)}}
     else
       :ignore
@@ -137,7 +138,8 @@ defmodule Vagus.Devices.Watcher do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{table_ref: ref} = state) do
-    {:noreply, %{state | table_ref: Resubscribe.down(state.table, :resubscribe)}}
+    {:noreply,
+     %{state | table_ref: Resubscribe.down(state.table, :resubscribe, state.send_after)}}
   end
 
   def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
@@ -152,14 +154,16 @@ defmodule Vagus.Devices.Watcher do
 
   def handle_info({:EXIT, _partition, _reason}, state) do
     Process.demonitor(state.table_ref, [:flush])
-    {:noreply, %{state | table_ref: Resubscribe.down(state.table, :resubscribe)}}
+
+    {:noreply,
+     %{state | table_ref: Resubscribe.down(state.table, :resubscribe, state.send_after)}}
   end
 
   def handle_info(:resubscribe, %{table_ref: ref} = state) when ref != nil,
     do: {:noreply, state}
 
   def handle_info(:resubscribe, state) do
-    case Resubscribe.retry(state.table, &subscribe_table/1, :resubscribe) do
+    case Resubscribe.retry(state.table, &subscribe_table/1, :resubscribe, state.send_after) do
       nil -> {:noreply, state}
       ref -> {:noreply, resync(%{state | table_ref: ref})}
     end

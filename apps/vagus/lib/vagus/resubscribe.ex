@@ -21,6 +21,9 @@ defmodule Vagus.Resubscribe do
 
   @retry_ms 1_000
 
+  @typedoc "Arms a timer: `Process.send_after/3`'s shape."
+  @type send_after :: (pid(), term(), non_neg_integer() -> term())
+
   @doc """
   Subscribes the calling process via `subscribe_fun.(server)` and monitors
   `server`. Returns the monitor ref, or `nil` when the server isn't running
@@ -49,13 +52,13 @@ defmodule Vagus.Resubscribe do
 
   @doc """
   The initial subscription: `subscribe/2`, and when that fails for a server
-  the caller `expected?` to be running, the same `msg` retry `down/2` arms.
+  the caller `expected?` to be running, the same `msg` retry `down/3` arms.
   """
-  @spec start(GenServer.server(), (GenServer.server() -> term()), term(), boolean()) ::
+  @spec start(GenServer.server(), (GenServer.server() -> term()), term(), boolean(), send_after()) ::
           reference() | nil
-  def start(server, subscribe_fun, msg, expected?) do
+  def start(server, subscribe_fun, msg, expected?, send_after \\ &Process.send_after/3) do
     case subscribe(server, subscribe_fun) do
-      nil when expected? -> down(server, msg)
+      nil when expected? -> down(server, msg, send_after)
       ref -> ref
     end
   end
@@ -63,22 +66,27 @@ defmodule Vagus.Resubscribe do
   @doc """
   The subscribed server went down: arm a `msg` retry if it is
   name-registered (and so can come back). Returns `nil`, the new ref.
+
+  `send_after` arms the retry timer (`Process.send_after/3` by default); a
+  caller with its own timer seam passes it so a test decides when the retry
+  fires instead of racing a real one-second timer.
   """
-  @spec down(GenServer.server(), term()) :: nil
-  def down(server, msg) do
-    if is_atom(server) or is_tuple(server), do: Process.send_after(self(), msg, @retry_ms)
+  @spec down(GenServer.server(), term(), send_after()) :: nil
+  def down(server, msg, send_after \\ &Process.send_after/3) do
+    if is_atom(server) or is_tuple(server), do: send_after.(self(), msg, @retry_ms)
     nil
   end
 
   @doc """
-  Handles the `msg` retry armed by `down/2`: subscribes again, re-arming
-  the retry while the server is still away. Returns the new monitor ref
-  (`nil` while still retrying).
+  Handles the `msg` retry armed by `down/3`: subscribes again, re-arming
+  the retry (through the same `send_after`) while the server is still away.
+  Returns the new monitor ref (`nil` while still retrying).
   """
-  @spec retry(GenServer.server(), (GenServer.server() -> term()), term()) :: reference() | nil
-  def retry(server, subscribe_fun, msg) do
+  @spec retry(GenServer.server(), (GenServer.server() -> term()), term(), send_after()) ::
+          reference() | nil
+  def retry(server, subscribe_fun, msg, send_after \\ &Process.send_after/3) do
     case subscribe(server, subscribe_fun) do
-      nil -> down(server, msg)
+      nil -> down(server, msg, send_after)
       ref -> ref
     end
   end

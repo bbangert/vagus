@@ -1,10 +1,9 @@
 defmodule Vagus.Network.Agentnet do
   @moduledoc """
-  The agent flavor's private bridge: the memory DB app (`agent_memory`) at
-  a fixed address, and the workers the orchestrator starts with
-  `--network agentnet`. `--internal`, so netavark adds no masquerade and
-  gives its containers no default route: nothing on it reaches beyond the
-  board. The orchestrator is host-networked and reaches the DB through the
+  The agent flavor's private bridge for the workers the orchestrator starts
+  with `--network agentnet`. `--internal`, so netavark adds no masquerade
+  and gives its containers no default route: nothing on it reaches beyond
+  the board. The workers reach the memory endpoint (`Vagus.Memory`) on the
   host's own gateway address; `Vagus.Network.Nat` keeps `hassio` apps out.
   """
 
@@ -17,11 +16,10 @@ defmodule Vagus.Network.Agentnet do
   @subnet "172.30.40.0/24"
   @gateway "172.30.40.1"
   @prefix "24"
-  @memory_ip "172.30.40.2"
   # A dummy port keeps the bridge, and the host's `.1`, while no container
-  # is attached: netavark deletes a portless bridge, and the host-networked
-  # orchestrator would lose its route to the DB. 15 characters, IFNAMSIZ's
-  # limit.
+  # is attached: netavark deletes a portless bridge, and the memory
+  # endpoint's gateway listener would lose its address. 15 characters,
+  # IFNAMSIZ's limit.
   @bridge_port "agentnet-anchor"
   # As `Vagus.Network.Nat`'s: a backoff that outlasts one network create.
   @lock_retries 8
@@ -32,13 +30,10 @@ defmodule Vagus.Network.Agentnet do
   @spec gateway() :: String.t()
   def gateway, do: @gateway
 
-  @spec memory_ip() :: String.t()
-  def memory_ip, do: @memory_ip
-
-  # Dynamic leases stay in the top half, so a worker can never take the
-  # DB's `.2` while the DB is down (a cold backup removes its container). A
-  # start-end, not `.128/25`: rendered as a CIDR range it would end on the
-  # /24's broadcast address.
+  # Dynamic leases stay in the top half: a board's existing network has this
+  # range, and one that differs from the spec is recreated. A start-end, not
+  # `.128/25`: rendered as a CIDR range it would end on the /24's broadcast
+  # address.
   @spec spec() :: NetworkSpec.t()
   def spec do
     %NetworkSpec{
@@ -63,9 +58,9 @@ defmodule Vagus.Network.Agentnet do
     if enabled?(opts), do: serialized(opts, fn -> do_ensure(opts) end), else: :ok
   end
 
-  # The boot gate and the memory app's start both ensure it; unserialized,
-  # both see it absent and the second create fails, or one remakes it
-  # (`--internal` repair) under the other.
+  # Unserialized, two ensures (the boot gate and any other caller) both see
+  # it absent and the second create fails, or one remakes it (`--internal`
+  # repair) under the other.
   defp serialized(opts, fun) do
     lock = {__MODULE__, self()}
 
@@ -81,8 +76,8 @@ defmodule Vagus.Network.Agentnet do
   defp do_ensure(opts) do
     result = Engine.ensure_network(spec(), opts)
 
-    # The host must own `.1` while no container is up, or the orchestrator,
-    # on the host network, has no route to the DB until netavark makes the
+    # The host must own `.1` while no container is up, or the memory
+    # endpoint has no gateway address to listen on until netavark makes the
     # bridge; the dummy port keeps netavark from deleting it.
     with true <- Vagus.Network.host_bridge?(opts),
          {:error, {args, out, status}} <- Vagus.Network.run_ip(bridge_commands(), opts) do

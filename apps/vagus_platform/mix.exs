@@ -2,12 +2,15 @@ defmodule VagusPlatform.MixProject do
   use Mix.Project
 
   @app :vagus_platform
-  @version "0.16.1"
-  @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green]
+  @version "0.19.0"
+  @all_targets [:rpi3_64, :dragon_q6a, :rubik_pi3, :rock_4d, :ha_green, :recomputer_rk3576]
 
   def project do
     [
-      app: @app,
+      # Spelled out, not `@app`: argus_beam's design review finds an
+      # umbrella's apps by reading each apps/*/mix.exs for a literal atom
+      # after the app key, and skips an app named through an attribute.
+      app: :vagus_platform,
       version: @version,
       build_path: "../../_build",
       config_path: "../../config/config.exs",
@@ -80,6 +83,11 @@ defmodule VagusPlatform.MixProject do
        path: "../../../nerves_system_vagus/ha_green",
        runtime: false,
        targets: :ha_green,
+       nerves: [compile: true]},
+      {:nerves_system_recomputer_rk3576,
+       path: "../../../nerves_system_vagus/recomputer_rk3576",
+       runtime: false,
+       targets: :recomputer_rk3576,
        nerves: [compile: true]}
     ]
   end

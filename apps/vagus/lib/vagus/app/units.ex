@@ -25,6 +25,7 @@ defmodule Vagus.App.Units do
       ensure: &ensure/1,
       in_flight?: &Vagus.Host.Shutdown.in_flight?/0,
       install_default: &install_default/1,
+      retire: &retire/1,
       follow_firmware: &follow_firmware/1,
       builtin_native?: &builtin_native?/1,
       native?: &native?/1,
@@ -135,6 +136,18 @@ defmodule Vagus.App.Units do
   end
 
   @doc """
+  For an app the firmware does not ship: the operation a request's uninstall
+  runs, except that a container the engine fails to stop or remove keeps the
+  app's file, or with the file already gone its data dir, for the next boot
+  to retry. With the file gone, whatever an interrupted uninstall left is
+  removed.
+  """
+  @spec retire(String.t()) :: :ok | :absent | {:error, term()}
+  def retire(slug) do
+    if slug in App.slugs(), do: App.retire(slug), else: Steps.remove_leftovers(slug)
+  end
+
+  @doc """
   The panel ships with the firmware and no store offers it, so its version
   is the firmware's: left behind, Core would offer an update to the version
   already running. Any other slug is left alone.
@@ -175,34 +188,15 @@ defmodule Vagus.App.Units do
     "host_network" => true
   }
 
-  # Cold, not a hot tar: a tar of a live cluster's PGDATA is not restorable,
-  # and pg_dump plus `backup_exclude` would need the exclude applied, which
-  # backups do not do yet. Its env is a per-slug hook (`Vagus.App.Steps`).
-  # A snapshot is refused past the 256 MiB a restore can inflate in memory,
-  # so a cluster beyond about 240 MiB (WAL included) needs a restore
-  # streamed to disk before it can be backed up.
-  # The watchdog dials Postgres's port, so a hung server is restarted.
-  @agent_memory %{
-    "name" => "Agent memory",
-    "version" => "pg17",
-    "slug" => "agent_memory",
-    "description" => "Postgres 17 with pgvector: the agents' memory, on the board-only agentnet.",
-    "arch" => ["aarch64"],
-    "image" => "docker.io/pgvector/pgvector",
-    "startup" => "application",
-    "boot" => "auto",
-    "init" => false,
-    "watchdog" => "tcp://[HOST]:5432",
-    "backup" => "cold"
-  }
-
   # Native, so it runs only where `:native_addon_slugs` allows it (the agent
-  # flavor); its image is a placeholder that is never pulled.
+  # flavor); its image is a placeholder that is never pulled. `hub_url` has
+  # no default: the hub is a host on the operator's LAN, and memory sent to
+  # a guessed one would leave the board unnoticed.
   @vagus_memory %{
     "name" => "Agent memory server",
-    "version" => "1.0.0",
+    "version" => "2.0.0",
     "slug" => "vagus_memory",
-    "description" => "MCP memory tools for the board's containers, over the agent memory DB.",
+    "description" => "MCP memory tools for the board's containers, forwarded to the memory hub.",
     "arch" => ["amd64", "aarch64", "armv7", "armhf", "i386"],
     "backend" => "native",
     "image" => "local/vagus_memory",
@@ -211,7 +205,7 @@ defmodule Vagus.App.Units do
     "init" => false,
     "host_network" => false,
     "options" => %{},
-    "schema" => %{}
+    "schema" => %{"hub_url" => "url?"}
   }
 
   @doc """
@@ -235,7 +229,6 @@ defmodule Vagus.App.Units do
     Config.parse(Map.put(@agent_orchestrator, "host_dbus", dbus?))
   end
 
-  def builtin_config("agent_memory", _opts), do: Config.parse(@agent_memory)
   def builtin_config("vagus_memory", _opts), do: Config.parse(@vagus_memory)
 
   def builtin_config("vagus", _opts),

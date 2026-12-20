@@ -130,4 +130,35 @@ defmodule Vagus.Backend.Host.DiskUsageTest do
       assert DiskUsage.usage_bytes("/definitely/not/a/real/path/xyz") == {0, 0}
     end
   end
+
+  describe "read_free_inodes/2" do
+    test "reads the free column of df -P -i, GNU or busybox" do
+      gnu =
+        "Filesystem Inodes IUsed IFree IUse% Mounted on\n/dev/sda1 655360 1200 654160 1% /data\n"
+
+      busybox =
+        "Filesystem Inodes Used Available Use% Mounted on\n/dev/root 1000 10 990 1% /data\n"
+
+      assert DiskUsage.read_free_inodes("/data", df: fn _ -> {gnu, 0} end) == {:ok, 654_160}
+      assert DiskUsage.read_free_inodes("/data", df: fn _ -> {busybox, 0} end) == {:ok, 990}
+    end
+
+    test "a filesystem that reports no inodes has no inode limit" do
+      overlay = "Filesystem Inodes IUsed IFree IUse% Mounted on\noverlay 0 0 0 - /\n"
+      assert DiskUsage.read_free_inodes("/", df: fn _ -> {overlay, 0} end) == {:ok, :unlimited}
+    end
+
+    test "a failed or unparseable df is an error, not zero free" do
+      assert DiskUsage.read_free_inodes("/x", df: fn _ -> {"df: /x: No such file", 1} end) ==
+               {:error, :df_failed}
+
+      assert DiskUsage.read_free_inodes("/x", df: fn _ -> {"garbage", 0} end) ==
+               {:error, :df_failed}
+    end
+
+    test "reads a real path" do
+      assert {:ok, free} = DiskUsage.read_free_inodes(".")
+      assert free == :unlimited or (is_integer(free) and free >= 0)
+    end
+  end
 end
