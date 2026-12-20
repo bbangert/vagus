@@ -97,12 +97,12 @@ defmodule Vagus.API.SupervisorOptions do
   Every flag in `feature_flag_names/0` and whether it is on, as
   `GET supervisor/info` reports them.
 
-  All off when the store is not running, which only a caller outside the
-  application's supervision tree can see.
+  Exits when the store is not running: a missing store must not read as
+  "restrictions off".
   """
   @spec feature_flags(GenServer.server()) :: %{optional(String.t()) => boolean()}
   def feature_flags(server \\ __MODULE__) do
-    set = if GenServer.whereis(server), do: GenServer.call(server, :feature_flags), else: %{}
+    set = GenServer.call(server, :feature_flags)
     Map.new(@feature_flags, &{&1, Map.get(set, &1, false)})
   end
 

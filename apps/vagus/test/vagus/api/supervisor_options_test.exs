@@ -261,11 +261,10 @@ defmodule Vagus.API.SupervisorOptionsTest do
       refute flags(store)["app_drop_net_raw"]
     end
 
-    test "all off when the store is not running" do
-      assert Enum.all?(
-               Map.values(SupervisorOptions.feature_flags(:no_such_store)),
-               &(&1 == false)
-             )
+    test "the read exits when the store is not running" do
+      name = :"no_such_store_#{System.unique_integer([:positive])}"
+
+      assert {:noproc, _} = catch_exit(SupervisorOptions.feature_flags(name))
     end
   end
 end
