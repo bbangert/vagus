@@ -84,6 +84,26 @@ defmodule Vagus.API.CoreSocketTest do
 
       assert capture_log(fn -> assert CoreSocket.path() == nil end) =~ "not under /run/supervisor"
     end
+
+    test "a path that climbs out of the directory is refused" do
+      Application.put_env(
+        :vagus,
+        :api_core_socket_path,
+        "/run/supervisor/../../tmp/supervisor.sock"
+      )
+
+      assert capture_log(fn -> assert CoreSocket.path() == nil end) =~ "not under /run/supervisor"
+    end
+
+    test "a path that stays inside the directory comes back normalized" do
+      Application.put_env(
+        :vagus,
+        :api_core_socket_path,
+        "/run/supervisor/api/../api/supervisor.sock"
+      )
+
+      assert CoreSocket.path() == "/run/supervisor/api/supervisor.sock"
+    end
   end
 
   describe "principal/1" do

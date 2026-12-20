@@ -47,7 +47,8 @@ defmodule Vagus.API.CoreSocket do
   @mark :vagus_api_core_socket
 
   @doc """
-  Where the socket is bound, or `nil` for none.
+  Where the socket is bound, or `nil` for none. The path is normalized, so a
+  `..` cannot step out of the directory.
 
   A path outside `Vagus.Core.Container.socket_dir/0` is refused with a
   warning: Core could not open it, and telling Core about a socket it cannot
@@ -60,8 +61,10 @@ defmodule Vagus.API.CoreSocket do
         nil
 
       path when is_binary(path) ->
-        if String.starts_with?(path, Container.socket_dir() <> "/") do
-          path
+        expanded = Path.expand(path)
+
+        if String.starts_with?(expanded, Container.socket_dir() <> "/") do
+          expanded
         else
           Logger.warning(
             "Vagus.API.CoreSocket: ignoring :api_core_socket_path #{inspect(path)}, " <>
