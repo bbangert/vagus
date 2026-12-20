@@ -275,18 +275,45 @@ defmodule Vagus.API.SupervisorOptions do
   end
 
   # Rename is atomic, so a power cut leaves the old file or the new one, never
-  # a truncated one. A stale temp from an earlier cut is simply overwritten.
+  # a truncated one; the file is synced before the rename and the directory
+  # after it, so a save that returned :ok is still there after the cut. A
+  # stale temp from an earlier cut is simply overwritten.
   # `path` is the config-time options-store path, not request input.
   # sobelow_skip ["Traversal.FileModule"]
   defp replace(path, content) do
     tmp = path <> ".tmp"
 
-    with :ok <- File.write(tmp, content),
-         :ok <- File.rename(tmp, path) do
+    with :ok <- write_synced(tmp, content),
+         :ok <- File.rename(tmp, path),
+         :ok <- sync_dir(Path.dirname(path)) do
       :ok
     else
       {:error, _reason} = error ->
         File.rm(tmp)
+        error
+    end
+  end
+
+  defp write_synced(path, body) do
+    case :file.open(path, [:write, :raw, :binary]) do
+      {:ok, fd} ->
+        written = with :ok <- :file.write(fd, body), do: :file.sync(fd)
+        closed = :file.close(fd)
+        if written == :ok, do: closed, else: written
+
+      error ->
+        error
+    end
+  end
+
+  defp sync_dir(dir) do
+    case :file.open(dir, [:read, :raw, :directory]) do
+      {:ok, fd} ->
+        synced = :file.sync(fd)
+        :file.close(fd)
+        synced
+
+      error ->
         error
     end
   end
