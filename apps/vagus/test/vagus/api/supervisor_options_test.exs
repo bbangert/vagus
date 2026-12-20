@@ -126,7 +126,7 @@ defmodule Vagus.API.SupervisorOptionsTest do
       :ok = File.mkdir_p(Path.dirname(path))
       File.write!(path, "not json { at all")
 
-      store1 = start_store(path)
+      store1 = ExUnit.CaptureLog.with_log(fn -> start_store(path) end) |> elem(0)
       assert SupervisorOptions.get(store1) == %{timezone: nil, country: nil, diagnostics: nil}
 
       assert :ok = SupervisorOptions.put(%{"timezone" => "UTC"}, store1)
@@ -192,6 +192,35 @@ defmodule Vagus.API.SupervisorOptionsTest do
                country: "NL",
                diagnostics: true
              }
+    end
+  end
+
+  describe "atomic persistence" do
+    test "a put leaves the new contents and no temp sibling", %{path: path} do
+      store = start_store(path)
+      assert :ok = SupervisorOptions.put(%{"timezone" => "UTC"}, store)
+
+      assert Jason.decode!(File.read!(path))["timezone"] == "UTC"
+      refute File.exists?(path <> ".tmp")
+    end
+
+    test "a stale temp from an interrupted write does not block the next put", %{path: path} do
+      File.write!(path <> ".tmp", "{\"timezone\": \"trunc")
+      store = start_store(path)
+
+      assert :ok = SupervisorOptions.put(%{"timezone" => "UTC"}, store)
+      assert Jason.decode!(File.read!(path))["timezone"] == "UTC"
+      refute File.exists?(path <> ".tmp")
+    end
+
+    test "a truncated file at start warns that the options were not loaded and still starts",
+         %{path: path} do
+      File.write!(path, ~s({"timezone": "UT))
+
+      {store, log} = ExUnit.CaptureLog.with_log(fn -> start_store(path) end)
+
+      assert log =~ "were not loaded"
+      assert SupervisorOptions.get(store) == %{timezone: nil, country: nil, diagnostics: nil}
     end
   end
 

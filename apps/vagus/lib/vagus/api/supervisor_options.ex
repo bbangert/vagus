@@ -184,7 +184,15 @@ defmodule Vagus.API.SupervisorOptions do
          {:ok, %{} = decoded} <- Jason.decode(contents) do
       decode_options(decoded)
     else
-      _not_found_or_invalid -> %{}
+      unusable ->
+        # `%{}` means "existing installation, flags off", so a lost file
+        # silently drops restrictions that were on.
+        Logger.warning(
+          "Vagus.API.SupervisorOptions: #{path} exists but could not be loaded " <>
+            "(#{inspect(unusable)}); the saved options, including the app capability flags, were not loaded"
+        )
+
+        %{}
     end
   end
 
@@ -248,7 +256,7 @@ defmodule Vagus.API.SupervisorOptions do
   defp persist(path, options) do
     :ok = File.mkdir_p(Path.dirname(path))
 
-    case File.write(path, Jason.encode!(options)) do
+    case replace(path, Jason.encode!(options)) do
       :ok ->
         :ok
 
@@ -257,6 +265,23 @@ defmodule Vagus.API.SupervisorOptions do
           "Vagus.API.SupervisorOptions: failed to persist #{path} (#{inspect(reason)}) — " <>
             "options change was not written to disk"
         )
+    end
+  end
+
+  # Rename is atomic, so a power cut leaves the old file or the new one, never
+  # a truncated one. A stale temp from an earlier cut is simply overwritten.
+  # `path` is the config-time options-store path, not request input.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp replace(path, content) do
+    tmp = path <> ".tmp"
+
+    with :ok <- File.write(tmp, content),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, _reason} = error ->
+        File.rm(tmp)
+        error
     end
   end
 
