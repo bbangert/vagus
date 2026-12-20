@@ -31,6 +31,16 @@ defmodule Vagus.Core.Container do
   it in its preparation, before Core is created: a bind mount whose source
   is missing fails the container start outright.
 
+  ## The API socket (`SUPERVISOR_SOCKET`)
+
+  The same directory carries the other direction: Vagus listens on
+  `Vagus.API.CoreSocket.path/0` inside it and `SUPERVISOR_SOCKET` names that
+  path to Core, which from 2026.12 calls the Supervisor API over it with no
+  token. A Core older than that ignores the variable. `SUPERVISOR` and
+  `SUPERVISOR_TOKEN` stay set, as upstream keeps them: `SUPERVISOR` is still
+  required by Core's `hassio` setup and the token by integrations that call
+  the API themselves.
+
   ## Deliberate v1 omissions vs. upstream `docker/homeassistant.py`
 
   * **`/etc/machine-id` bind** — Nerves' `/etc` is read-only firmware, there
@@ -59,7 +69,7 @@ defmodule Vagus.Core.Container do
     what keeps the bare form here correct, and why it must stay bare.
   """
 
-  alias Vagus.API.Token
+  alias Vagus.API.{CoreSocket, Token}
   alias Vagus.Network
   alias Vagus.Runtime.Engine.ContainerSpec
   alias Vagus.Runtime.Migration
@@ -137,6 +147,9 @@ defmodule Vagus.Core.Container do
       so tests never touch the real persisted/on-disk token.
     * `:tz` - the `TZ` env value. Defaults to `"UTC"`.
     * `:homeassistant_path` - the /config bind source (see `config_path/1`).
+    * `:supervisor_socket` - the `SUPERVISOR_SOCKET` env value, `nil` for
+      none. Defaults to `Vagus.API.CoreSocket.path/0` while the API is
+      enabled.
     * `:dbus?` - whether Core gets the host system-bus bind. Defaults to
       `Vagus.Bluetooth.daemons_present?/0`.
   """
@@ -151,7 +164,7 @@ defmodule Vagus.Core.Container do
       name: name(),
       image: image(version),
       hostname: @default_name,
-      env: env(ip, token, tz),
+      env: env(ip, token, tz, supervisor_socket(opts)),
       secret_env: ["SUPERVISOR_TOKEN", "HASSIO_TOKEN"],
       network: :host,
       # Upstream's Core resolves through the Supervisor's DNS too, which is
@@ -266,15 +279,27 @@ defmodule Vagus.Core.Container do
   defp canonical(list) when is_list(list), do: Enum.map(list, &canonical/1)
   defp canonical(other), do: other
 
-  defp env(ip, token, tz) do
-    [
-      {"SUPERVISOR", ip},
-      {"HASSIO", ip},
-      {"SUPERVISOR_TOKEN", token},
-      {"HASSIO_TOKEN", token},
-      {"SUPERVISOR_CORE_API_SOCKET", @socket_path},
-      {"TZ", tz}
-    ]
+  defp env(ip, token, tz, supervisor_socket) do
+    Enum.reject(
+      [
+        {"SUPERVISOR", ip},
+        {"HASSIO", ip},
+        {"SUPERVISOR_TOKEN", token},
+        {"HASSIO_TOKEN", token},
+        {"SUPERVISOR_CORE_API_SOCKET", @socket_path},
+        supervisor_socket && {"SUPERVISOR_SOCKET", supervisor_socket},
+        {"TZ", tz}
+      ],
+      &is_nil/1
+    )
+  end
+
+  # Only when the API is serving: with the API off nothing listens on the
+  # socket, and Core given `SUPERVISOR_SOCKET` does not fall back to TCP.
+  defp supervisor_socket(opts) do
+    Keyword.get_lazy(opts, :supervisor_socket, fn ->
+      if Application.get_env(:vagus, :api_server_enabled, true), do: CoreSocket.path()
+    end)
   end
 
   # `/run/dbus` is made only by `Vagus.Bluetooth`, so a firmware without the

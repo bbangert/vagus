@@ -61,6 +61,15 @@
   {"lib/vagus/api/router.ex", :pattern_match_cov},
   {"lib/vagus/backend/host/host_stub.ex", :pattern_match},
 
+  # ── Root 6: Plug types `remote_ip` without Bandit's unix-socket peer ─────
+  # `Plug.Conn.t()` says `remote_ip` is an `:inet.ip_address()`, but Bandit
+  # sets `{:local, path}` for a request accepted on a unix socket
+  # (`Bandit.SocketHelpers`), which is what every request on
+  # `Vagus.API.CoreSocket` carries. Dialyzer therefore calls the clause that
+  # handles that peer unreachable; `core_socket_test.exs` reaches it over a
+  # real socket.
+  {"lib/vagus/api/ingress_proxy.ex", :pattern_match},
+
   # ── Root 5: Mix is absent from the PLT, so Mix tasks look nonexistent ───
   # `Mix.Task.run/1`, `Mix.raise/1`, `Mix.shell/0` and `Mix.Project.apps_paths/0`
   # all resolve at task-run time, but :mix is not an application dependency of

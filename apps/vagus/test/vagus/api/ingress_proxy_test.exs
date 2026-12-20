@@ -591,6 +591,68 @@ defmodule Vagus.API.IngressProxyTest do
     assert by_name["x-forwarded-for"] == ["203.0.113.9, 127.0.0.1"]
   end
 
+  describe "through Core's unix socket" do
+    # A unix peer has no address to append, so the header must reach the
+    # add-on exactly as Core wrote it.
+    setup %{token: token} do
+      dir = Path.join(System.tmp_dir!(), "vip_#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf(dir) end)
+      path = Path.join([dir, "api", "supervisor.sock"])
+
+      {:ok, sup} = start_supervised({DynamicSupervisor, name: :ingress_core_socket_sup})
+
+      options =
+        Keyword.merge(Vagus.API.CoreSocket.listener_options(path),
+          name: nil,
+          supervisor: sup,
+          listener_name: :ingress_core_socket_bandit
+        )
+
+      {listener, _log} =
+        ExUnit.CaptureLog.with_log(fn -> start_supervised!({Vagus.API.Listener, options}) end)
+
+      # The bind happens in the listener's `{:continue, :listen}`.
+      :sys.get_state(listener)
+
+      {:ok, session} = Vagus.Ingress.create_session()
+
+      %{
+        socket_path: path,
+        cookie: cookie_header(session),
+        echo_path: "/ingress/#{token}/echo-headers"
+      }
+    end
+
+    defp echo_headers_over_socket(path, request_path, headers) do
+      {:ok, socket} = :gen_tcp.connect({:local, path}, 0, [:binary, active: false])
+      on_exit(fn -> :gen_tcp.close(socket) end)
+
+      :ok =
+        :gen_tcp.send(socket, raw_http_request("GET", request_path, "localhost", headers, nil))
+
+      resp = recv_http_response(socket, 5_000)
+
+      assert resp.status == 200
+      headers_by_name(%{"headers" => Jason.decode!(resp.body)["headers"]})
+    end
+
+    test "an inbound x-forwarded-for reaches the add-on unchanged", ctx do
+      by_name =
+        echo_headers_over_socket(ctx.socket_path, ctx.echo_path, [
+          ctx.cookie,
+          {"X-Forwarded-For", "203.0.113.9"}
+        ])
+
+      assert by_name["x-forwarded-for"] == ["203.0.113.9"]
+    end
+
+    test "no x-forwarded-for is added when Core sent none", ctx do
+      by_name = echo_headers_over_socket(ctx.socket_path, ctx.echo_path, [ctx.cookie])
+
+      refute Map.has_key?(by_name, "x-forwarded-for")
+    end
+  end
+
   test "a client-sent content-length is stripped even with no body to buffer (GET)", %{
     proxy_base: base,
     token: token

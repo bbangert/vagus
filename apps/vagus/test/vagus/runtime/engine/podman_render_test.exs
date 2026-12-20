@@ -474,6 +474,23 @@ defmodule Vagus.Runtime.Engine.PodmanRenderTest do
       refute "--hostname" in argv
     end
 
+    test "a dropped capability Docker grants and podman does not is just not added" do
+      argv = render(cap_drop: ["NET_RAW", "AUDIT_WRITE", "MKNOD"])
+      refute "--cap-drop" in argv
+      refute Enum.any?(["AUDIT_WRITE", "MKNOD", "NET_RAW"], &(&1 in argv))
+    end
+
+    test "a dropped capability podman grants by default is dropped" do
+      argv = render(cap_drop: ["NET_RAW", "SETFCAP"])
+      assert ["--cap-drop", "SETFCAP"] -- argv == []
+      assert ["--cap-add", "AUDIT_WRITE", "--cap-add", "MKNOD"] -- argv == []
+      refute "NET_RAW" in argv
+    end
+
+    test "a privileged container drops nothing" do
+      refute "--cap-drop" in render(privileged: true, cap_drop: ["SETFCAP"])
+    end
+
     test "a privileged container gets the spec's capabilities but not Docker's three" do
       argv = render(privileged: true, cap_add: ["NET_ADMIN"])
       assert ["--cap-add", "NET_ADMIN"] -- argv == []

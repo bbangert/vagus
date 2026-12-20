@@ -44,6 +44,25 @@ defmodule Vagus.API.RouterSupervisorOptionsTest do
   defp get_supervisor_info, do: conn(:get, "/supervisor/info") |> authed() |> call()
   defp get_info, do: conn(:get, "/info") |> authed() |> call()
 
+  describe "a save that fails" do
+    test "answers 500 and GET keeps reporting the old value" do
+      assert post_options(%{"timezone" => "UTC"}).status == 200
+
+      # A directory on the temp name fails the write even as root.
+      tmp = Application.fetch_env!(:vagus, :supervisor_options_path) <> ".tmp"
+      File.mkdir_p!(tmp)
+      on_exit(fn -> File.rm_rf(tmp) end)
+
+      conn =
+        ExUnit.CaptureLog.with_log(fn -> post_options(%{"timezone" => "Europe/Amsterdam"}) end)
+        |> elem(0)
+
+      assert conn.status == 500
+      assert json_body(conn)["message"] == "the options could not be saved"
+      assert json_body(get_supervisor_info())["data"]["timezone"] == "UTC"
+    end
+  end
+
   describe "persisted fields: save via POST, read back via GET (E5)" do
     test "timezone round-trips through /supervisor/info and /info" do
       conn = post_options(%{"timezone" => "Europe/Amsterdam"})
@@ -214,6 +233,44 @@ defmodule Vagus.API.RouterSupervisorOptionsTest do
       conn = post_options(%{})
       assert conn.status == 200
       assert json_body(conn)["data"] == %{}
+    end
+  end
+
+  describe "feature_flags" do
+    setup do
+      before = SupervisorOptions.feature_flags()
+
+      on_exit(fn ->
+        :ok =
+          SupervisorOptions.put(%{
+            "feature_flags" => Map.take(before, ~w(app_drop_net_raw app_reduced_capabilities))
+          })
+      end)
+    end
+
+    test "a posted app flag reads back from /supervisor/info beside every other flag" do
+      assert post_options(%{"feature_flags" => %{"app_drop_net_raw" => false}}).status == 200
+
+      flags = json_body(get_supervisor_info())["data"]["feature_flags"]
+
+      assert flags["app_drop_net_raw"] == false
+
+      assert Enum.sort(Map.keys(flags)) ==
+               ~w(app_drop_net_raw app_reduced_capabilities supervisor_v2_api supervisor_websocket_v2_api)
+
+      assert post_options(%{"feature_flags" => %{"app_drop_net_raw" => true}}).status == 200
+      assert json_body(get_supervisor_info())["data"]["feature_flags"]["app_drop_net_raw"]
+    end
+
+    test "a V2 flag is accepted and stays off: there is no V2 API to turn on" do
+      assert post_options(%{"feature_flags" => %{"supervisor_v2_api" => true}}).status == 200
+      refute json_body(get_supervisor_info())["data"]["feature_flags"]["supervisor_v2_api"]
+    end
+
+    test "an unknown flag, a non-boolean value and a non-object are 400s" do
+      assert post_options(%{"feature_flags" => %{"nope" => true}}).status == 400
+      assert post_options(%{"feature_flags" => %{"app_drop_net_raw" => "yes"}}).status == 400
+      assert post_options(%{"feature_flags" => true}).status == 400
     end
   end
 end

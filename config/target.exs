@@ -188,6 +188,12 @@ config :mdns_lite,
 config :vagus, :api_port, 8888
 config :vagus, :api_bind_ip, "172.30.32.2"
 
+# The unix socket the API also listens on for Core, named to it as
+# SUPERVISOR_SOCKET (`Vagus.API.CoreSocket`). It must sit under
+# `Vagus.Core.Container.socket_dir/0`, the directory bound into Core.
+# Target-only: unset on :host/:test, where Core keeps using TCP.
+config :vagus, :api_core_socket_path, "/run/supervisor/api/supervisor.sock"
+
 # DNAT management for the port-80 add-on contract above
 # (`Vagus.Network.Nat`, an nft table). Target-only: :host/:test have neither
 # a 172.30.32.2 nor nft.

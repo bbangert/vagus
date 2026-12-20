@@ -37,6 +37,10 @@ defmodule Vagus.API.Auth do
       `Vagus.App.Directory` and answered by its process → `{:addon, identity}`;
     * otherwise a 401 error envelope, halted before dispatch.
 
+  A request on Core's unix socket carries no token and is `:supervisor` by
+  where it arrived (`Vagus.API.CoreSocket.principal/1`), as upstream names a
+  socket's requests after the socket.
+
   ## The role gate
 
   An authenticated caller is then graded by `Vagus.API.Authz` against
@@ -70,7 +74,7 @@ defmodule Vagus.API.Auth do
 
   require Logger
 
-  alias Vagus.API.{Authz, Envelope, Refusal, SourceGuard, Tiers, Token}
+  alias Vagus.API.{Authz, CoreSocket, Envelope, Refusal, SourceGuard, Tiers, Token}
   alias Vagus.App
 
   @impl Plug
@@ -189,8 +193,10 @@ defmodule Vagus.API.Auth do
     Envelope.send_error(conn, "unauthorized", 403)
   end
 
+  # Upstream names a request on a principal's unix socket after the socket
+  # and never looks at a token there (`security.py`'s `token_validation`).
   defp authenticate(conn) do
-    case conn |> token() |> principal() do
+    case CoreSocket.principal(conn) || conn |> token() |> principal() do
       :anonymous -> unauthorized(conn)
       caller -> authorize(conn, caller)
     end

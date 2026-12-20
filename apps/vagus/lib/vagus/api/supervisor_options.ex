@@ -24,6 +24,21 @@ defmodule Vagus.API.SupervisorOptions do
   at hassio entry setup and on every core-config update, and `{diagnostics}`
   whenever the user toggles diagnostics sharing; before this store existed
   every one of those posts was silently discarded.
+
+  ## Feature flags
+
+  `feature_flags` holds upstream's two app capability flags,
+  `app_drop_net_raw` and `app_reduced_capabilities`
+  (`Vagus.App.Capabilities` is what they do). As upstream
+  (`supervisor/config.py`'s `NEW_INSTALLATION_FEATURE_FLAGS`), both are on
+  for a new installation and off for an existing one until set: an app that
+  worked with the wider set must not lose it in an update. "New" is no
+  options file at `init/1`. Core posts its timezone at its first `hassio`
+  setup, so a board that has run Core has the file.
+
+  The defaults are not written at `init/1`. They ride in memory and are
+  saved by the first `put/2`, before which a restart finds no file and
+  decides the same way.
   """
 
   use GenServer
@@ -31,6 +46,11 @@ defmodule Vagus.API.SupervisorOptions do
   require Logger
 
   @persisted_fields ~w(timezone country diagnostics)
+
+  # Upstream's `FeatureFlag` enum. Only the app flags do anything here: there
+  # is no V2 API to turn on, so those two are always reported off.
+  @app_feature_flags ~w(app_drop_net_raw app_reduced_capabilities)
+  @feature_flags @app_feature_flags ++ ~w(supervisor_v2_api supervisor_websocket_v2_api)
 
   @typedoc "The subset of POST supervisor/options fields this store persists."
   @type options :: %{optional(String.t()) => term()}
@@ -43,6 +63,8 @@ defmodule Vagus.API.SupervisorOptions do
     * `:name` - GenServer name, defaults to `__MODULE__`.
     * `:path` - file path to persist to, defaults to
       `config :vagus, :supervisor_options_path`.
+    * `:sync_dir` - `(dir -> :ok | {:error, term})` run after the rename;
+      a seam for tests, since a real directory fsync can't be made to fail.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -69,15 +91,40 @@ defmodule Vagus.API.SupervisorOptions do
     GenServer.call(server, :get)
   end
 
+  @doc "Every feature flag upstream reports, by name (`#{inspect(@feature_flags)}`)."
+  @spec feature_flag_names() :: [String.t()]
+  def feature_flag_names, do: @feature_flags
+
+  @doc """
+  Every flag in `feature_flag_names/0` and whether it is on, as
+  `GET supervisor/info` reports them.
+
+  Exits when the store is not running: a missing store must not read as
+  "restrictions off".
+  """
+  @spec feature_flags(GenServer.server()) :: %{optional(String.t()) => boolean()}
+  def feature_flags(server \\ __MODULE__) do
+    set = GenServer.call(server, :feature_flags)
+    Map.new(@feature_flags, &{&1, Map.get(set, &1, false)})
+  end
+
   @doc """
   Merges `fields` (string-keyed, e.g. `%{"timezone" => "UTC"}`) into the
   persisted set — only `#{inspect(@persisted_fields)}` are ever kept, same
   "unknown/unhandled keys are silently dropped here" contract
   `Vagus.Core.TokenStore.put_options/2` follows (the caller,
   `Vagus.API.Router`, has already validated shape/type before this is
-  called, but this store does not trust that alone). Always succeeds.
+  called, but this store does not trust that alone).
+
+  Returns `{:error, reason}` when the file cannot be written; the in-memory
+  options stay as they were, so what `get/1` reports never gets ahead of what
+  a restart would load.
+
+  `{:error, {:not_durable, reason}}` means the file was replaced but the
+  directory sync failed: the new options are in effect (and what a restart
+  would load, unless power is lost first), so they are adopted in memory too.
   """
-  @spec put(options(), GenServer.server()) :: :ok
+  @spec put(options(), GenServer.server()) :: :ok | {:error, term()}
   def put(fields, server \\ __MODULE__) when is_map(fields) do
     GenServer.call(server, {:put, fields})
   end
@@ -87,8 +134,9 @@ defmodule Vagus.API.SupervisorOptions do
   @impl GenServer
   def init(opts) do
     path = Keyword.get(opts, :path, options_path())
-    options = read_persisted(path)
-    {:ok, %{path: path, options: options}}
+    options = if File.exists?(path), do: read_persisted(path), else: new_installation()
+    sync_dir = Keyword.get(opts, :sync_dir, &sync_dir/1)
+    {:ok, %{path: path, options: options, sync_dir: sync_dir}}
   end
 
   @impl GenServer
@@ -106,12 +154,46 @@ defmodule Vagus.API.SupervisorOptions do
     {:reply, reply, state}
   end
 
+  def handle_call(:feature_flags, _from, state) do
+    {:reply, Map.get(state.options, "feature_flags", %{}), state}
+  end
+
   def handle_call({:put, fields}, _from, state) do
     accepted = Map.take(fields, @persisted_fields)
-    new_options = Map.merge(state.options, accepted)
-    persist(state.path, new_options)
-    {:reply, :ok, %{state | options: new_options}}
+
+    flags =
+      Map.merge(
+        Map.get(state.options, "feature_flags", %{}),
+        app_flags(Map.get(fields, "feature_flags"))
+      )
+
+    new_options =
+      state.options
+      |> Map.merge(accepted)
+      |> then(&if flags == %{}, do: &1, else: Map.put(&1, "feature_flags", flags))
+
+    case persist(state.path, new_options, state.sync_dir) do
+      :ok ->
+        {:reply, :ok, %{state | options: new_options}}
+
+      {:error, {:not_durable, _reason}} = error ->
+        {:reply, error, %{state | options: new_options}}
+
+      {:error, _reason} = error ->
+        {:reply, error, state}
+    end
   end
+
+  defp new_installation, do: %{"feature_flags" => Map.new(@app_feature_flags, &{&1, true})}
+
+  # The app flags with a boolean value, out of whatever was posted or read.
+  defp app_flags(%{} = flags) do
+    for {name, value} <- flags, name in @app_feature_flags, is_boolean(value), into: %{} do
+      {name, value}
+    end
+  end
+
+  defp app_flags(_absent_or_malformed), do: %{}
 
   # `path` is the compile/config-time options-store path, never request
   # input — no user-controlled traversal is possible.
@@ -121,7 +203,15 @@ defmodule Vagus.API.SupervisorOptions do
          {:ok, %{} = decoded} <- Jason.decode(contents) do
       decode_options(decoded)
     else
-      _not_found_or_invalid -> %{}
+      unusable ->
+        # `%{}` means "existing installation, flags off", so a lost file
+        # silently drops restrictions that were on.
+        Logger.warning(
+          "Vagus.API.SupervisorOptions: #{path} exists but could not be loaded " <>
+            "(#{inspect(unusable)}); the saved options, including the app capability flags, were not loaded"
+        )
+
+        %{}
     end
   end
 
@@ -138,6 +228,14 @@ defmodule Vagus.API.SupervisorOptions do
     |> put_decoded("timezone", decode_string(decoded, "timezone"))
     |> put_decoded("country", decode_string(decoded, "country"))
     |> put_decoded("diagnostics", decode_boolean(decoded, "diagnostics"))
+    |> put_decoded("feature_flags", decode_flags(decoded))
+  end
+
+  defp decode_flags(decoded) do
+    case app_flags(Map.get(decoded, "feature_flags")) do
+      flags when flags == %{} -> nil
+      flags -> flags
+    end
   end
 
   defp put_decoded(map, _key, nil), do: map
@@ -174,18 +272,74 @@ defmodule Vagus.API.SupervisorOptions do
 
   # `path` is the compile/config-time options-store path, not request input.
   # sobelow_skip ["Traversal.FileModule"]
-  defp persist(path, options) do
-    :ok = File.mkdir_p(Path.dirname(path))
+  defp persist(path, options, sync_dir) do
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- replace(path, Jason.encode!(options), sync_dir) do
+      :ok
+    else
+      {:error, {:not_durable, reason}} = error ->
+        Logger.error(
+          "Vagus.API.SupervisorOptions: #{path} was written and is in effect, but syncing " <>
+            "its directory failed (#{inspect(reason)}) — the change may not survive a power loss"
+        )
 
-    case File.write(path, Jason.encode!(options)) do
-      :ok ->
-        :ok
+        error
 
-      {:error, reason} ->
+      {:error, reason} = error ->
         Logger.error(
           "Vagus.API.SupervisorOptions: failed to persist #{path} (#{inspect(reason)}) — " <>
             "options change was not written to disk"
         )
+
+        error
+    end
+  end
+
+  # Rename is atomic, so a power cut leaves the old file or the new one, never
+  # a truncated one; the file is synced before the rename and the directory
+  # after it, so a save that returned :ok is still there after the cut. A
+  # stale temp from an earlier cut is simply overwritten. A directory sync
+  # failure comes back as `:not_durable` because the rename already took
+  # effect, unlike every earlier failure.
+  # `path` is the config-time options-store path, not request input.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp replace(path, content, sync_dir) do
+    tmp = path <> ".tmp"
+
+    with :ok <- write_synced(tmp, content),
+         :ok <- File.rename(tmp, path) do
+      case sync_dir.(Path.dirname(path)) do
+        :ok -> :ok
+        {:error, reason} -> {:error, {:not_durable, reason}}
+      end
+    else
+      {:error, _reason} = error ->
+        File.rm(tmp)
+        error
+    end
+  end
+
+  defp write_synced(path, body) do
+    case :file.open(path, [:write, :raw, :binary]) do
+      {:ok, fd} ->
+        written = with :ok <- :file.write(fd, body), do: :file.sync(fd)
+        closed = :file.close(fd)
+        if written == :ok, do: closed, else: written
+
+      error ->
+        error
+    end
+  end
+
+  defp sync_dir(dir) do
+    case :file.open(dir, [:read, :raw, :directory]) do
+      {:ok, fd} ->
+        synced = :file.sync(fd)
+        :file.close(fd)
+        synced
+
+      error ->
+        error
     end
   end
 

@@ -36,6 +36,16 @@ defmodule Vagus.API.SourceGuardTest do
     :persistent_term.put({SourceGuard, :local_addresses}, MapSet.new(addresses))
   end
 
+  describe "allowed?/1 for a unix-socket peer" do
+    test "is admitted whether or not the guard is on" do
+      Application.put_env(:vagus, :api_source_guard, true)
+      assert SourceGuard.allowed?({:local, ""})
+
+      Application.put_env(:vagus, :api_source_guard, false)
+      assert SourceGuard.allowed?({:local, ""})
+    end
+  end
+
   describe "allowed?/1 when the guard is on" do
     test "loopback is allowed, v4 and v6" do
       seed_local([])
