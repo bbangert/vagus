@@ -19,12 +19,12 @@ defmodule Vagus.API.SupervisorOptionsTest do
   # SupervisorOptions, which would collide across the multiple
   # differently-named instances some of these tests start, and wouldn't be
   # stop_supervised!-able by name (mirrors token_store_test.exs).
-  defp start_store(path, name \\ nil) do
+  defp start_store(path, name \\ nil, extra \\ []) do
     name = name || :"supervisor_options_#{System.unique_integer([:positive])}"
 
     start_supervised!(%{
       id: name,
-      start: {SupervisorOptions, :start_link, [[name: name, path: path]]}
+      start: {SupervisorOptions, :start_link, [[name: name, path: path] ++ extra]}
     })
 
     name
@@ -268,6 +268,34 @@ defmodule Vagus.API.SupervisorOptionsTest do
 
       assert {:error, _reason} = put_quietly(store, %{"timezone" => "UTC"})
       assert SupervisorOptions.get(store).timezone == nil
+    end
+
+    test "a failed directory sync is reported but the new options are in force", %{path: path} do
+      store = start_store(path, nil, sync_dir: fn _dir -> {:error, :eio} end)
+
+      fields = %{
+        "timezone" => "Europe/Amsterdam",
+        "feature_flags" => %{"app_drop_net_raw" => false}
+      }
+
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn -> SupervisorOptions.put(fields, store) end)
+
+      assert result == {:error, {:not_durable, :eio}}
+      assert log =~ "may not survive a power loss"
+      refute log =~ "was not written to disk"
+
+      assert SupervisorOptions.get(store).timezone == "Europe/Amsterdam"
+      assert SupervisorOptions.feature_flags(store)["app_drop_net_raw"] == false
+
+      on_disk = Jason.decode!(File.read!(path))
+      assert on_disk["timezone"] == "Europe/Amsterdam"
+      assert on_disk["feature_flags"]["app_drop_net_raw"] == false
+      refute File.exists?(path <> ".tmp")
+
+      restarted = start_store(path)
+      assert SupervisorOptions.get(restarted).timezone == "Europe/Amsterdam"
+      assert SupervisorOptions.feature_flags(restarted)["app_drop_net_raw"] == false
     end
   end
 

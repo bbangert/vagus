@@ -63,6 +63,8 @@ defmodule Vagus.API.SupervisorOptions do
     * `:name` - GenServer name, defaults to `__MODULE__`.
     * `:path` - file path to persist to, defaults to
       `config :vagus, :supervisor_options_path`.
+    * `:sync_dir` - `(dir -> :ok | {:error, term})` run after the rename;
+      a seam for tests, since a real directory fsync can't be made to fail.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -117,6 +119,10 @@ defmodule Vagus.API.SupervisorOptions do
   Returns `{:error, reason}` when the file cannot be written; the in-memory
   options stay as they were, so what `get/1` reports never gets ahead of what
   a restart would load.
+
+  `{:error, {:not_durable, reason}}` means the file was replaced but the
+  directory sync failed: the new options are in effect (and what a restart
+  would load, unless power is lost first), so they are adopted in memory too.
   """
   @spec put(options(), GenServer.server()) :: :ok | {:error, term()}
   def put(fields, server \\ __MODULE__) when is_map(fields) do
@@ -129,7 +135,8 @@ defmodule Vagus.API.SupervisorOptions do
   def init(opts) do
     path = Keyword.get(opts, :path, options_path())
     options = if File.exists?(path), do: read_persisted(path), else: new_installation()
-    {:ok, %{path: path, options: options}}
+    sync_dir = Keyword.get(opts, :sync_dir, &sync_dir/1)
+    {:ok, %{path: path, options: options, sync_dir: sync_dir}}
   end
 
   @impl GenServer
@@ -165,9 +172,15 @@ defmodule Vagus.API.SupervisorOptions do
       |> Map.merge(accepted)
       |> then(&if flags == %{}, do: &1, else: Map.put(&1, "feature_flags", flags))
 
-    case persist(state.path, new_options) do
-      :ok -> {:reply, :ok, %{state | options: new_options}}
-      {:error, _reason} = error -> {:reply, error, state}
+    case persist(state.path, new_options, state.sync_dir) do
+      :ok ->
+        {:reply, :ok, %{state | options: new_options}}
+
+      {:error, {:not_durable, _reason}} = error ->
+        {:reply, error, %{state | options: new_options}}
+
+      {:error, _reason} = error ->
+        {:reply, error, state}
     end
   end
 
@@ -259,11 +272,19 @@ defmodule Vagus.API.SupervisorOptions do
 
   # `path` is the compile/config-time options-store path, not request input.
   # sobelow_skip ["Traversal.FileModule"]
-  defp persist(path, options) do
+  defp persist(path, options, sync_dir) do
     with :ok <- File.mkdir_p(Path.dirname(path)),
-         :ok <- replace(path, Jason.encode!(options)) do
+         :ok <- replace(path, Jason.encode!(options), sync_dir) do
       :ok
     else
+      {:error, {:not_durable, reason}} = error ->
+        Logger.error(
+          "Vagus.API.SupervisorOptions: #{path} was written and is in effect, but syncing " <>
+            "its directory failed (#{inspect(reason)}) — the change may not survive a power loss"
+        )
+
+        error
+
       {:error, reason} = error ->
         Logger.error(
           "Vagus.API.SupervisorOptions: failed to persist #{path} (#{inspect(reason)}) — " <>
@@ -277,16 +298,20 @@ defmodule Vagus.API.SupervisorOptions do
   # Rename is atomic, so a power cut leaves the old file or the new one, never
   # a truncated one; the file is synced before the rename and the directory
   # after it, so a save that returned :ok is still there after the cut. A
-  # stale temp from an earlier cut is simply overwritten.
+  # stale temp from an earlier cut is simply overwritten. A directory sync
+  # failure comes back as `:not_durable` because the rename already took
+  # effect, unlike every earlier failure.
   # `path` is the config-time options-store path, not request input.
   # sobelow_skip ["Traversal.FileModule"]
-  defp replace(path, content) do
+  defp replace(path, content, sync_dir) do
     tmp = path <> ".tmp"
 
     with :ok <- write_synced(tmp, content),
-         :ok <- File.rename(tmp, path),
-         :ok <- sync_dir(Path.dirname(path)) do
-      :ok
+         :ok <- File.rename(tmp, path) do
+      case sync_dir.(Path.dirname(path)) do
+        :ok -> :ok
+        {:error, reason} -> {:error, {:not_durable, reason}}
+      end
     else
       {:error, _reason} = error ->
         File.rm(tmp)

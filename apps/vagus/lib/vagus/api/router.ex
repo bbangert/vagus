@@ -1508,8 +1508,18 @@ defmodule Vagus.API.Router do
     case validate_supervisor_options(conn.body_params) do
       {:ok, persisted} ->
         case SupervisorOptions.put(persisted) do
-          :ok -> Envelope.send_ok(conn, %{})
-          {:error, _reason} -> Envelope.send_error(conn, "the options could not be saved", 500)
+          :ok ->
+            Envelope.send_ok(conn, %{})
+
+          {:error, {:not_durable, _reason}} ->
+            Envelope.send_error(
+              conn,
+              "the options were applied but may not survive a power loss",
+              500
+            )
+
+          {:error, _reason} ->
+            Envelope.send_error(conn, "the options could not be saved", 500)
         end
 
       {:error, message} ->
