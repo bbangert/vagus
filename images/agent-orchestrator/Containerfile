@@ -4,13 +4,27 @@ FROM ${BASE}
 # The entrypoint chowns the root-owned /data bind mount before dropping to agent.
 USER root
 
+# The standalone release includes its runtime and native modules. Only the
+# orchestrator needs it, not the per-task worker images.
+ARG T3_VERSION=0.1.17
+ARG T3_SHA256=16e3f22dcad0a3263d8c8908961ab085a7ccdfcbc69abd9400f262a7def0f931
+RUN curl -fsSL --retry 3 "https://github.com/pingdotgg/t3code/releases/download/v${T3_VERSION}/t3-${T3_VERSION}-linux-arm64.tar.gz" -o /tmp/t3.tar.gz \
+ && echo "$T3_SHA256  /tmp/t3.tar.gz" | sha256sum -c - \
+ && mkdir /opt/t3 \
+ && tar -xzf /tmp/t3.tar.gz --strip-components=1 -C /opt/t3 \
+ && rm /tmp/t3.tar.gz \
+ && ln -s /opt/t3/t3 /usr/local/bin/t3
+
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint
+COPY --chmod=0755 start-t3 /usr/local/bin/start-t3
 COPY --chmod=0755 claude-loop.sh /usr/local/bin/claude-loop
 COPY --chmod=0755 vagus /usr/local/bin/vagus
 COPY --chmod=0755 worker-config /usr/local/bin/worker-config
 COPY --chown=agent:agent CLAUDE.md /work/CLAUDE.md
+COPY --chown=agent:agent CLAUDE.md /work/AGENTS.md
 
-ENV CLAUDE_CONFIG_DIR=/data/claude \
+ENV T3CODE_HOME=/data/t3 \
+    CLAUDE_CONFIG_DIR=/data/claude \
     VAGUS_DIST_FILE=/run/vagus-dist/node.json
 
 # tini: without a reaper, sleep loops have hit the 10 s stop kill (exit 137).

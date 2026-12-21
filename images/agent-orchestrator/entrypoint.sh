@@ -41,10 +41,26 @@ jq 'if (.mcpServers["vagus-memory"] | type == "object")
 chown agent:agent "$tmp"
 mv -T -- "$tmp" "$state"
 
+agent_cmd=(setpriv --reuid=agent --regid=agent --init-groups
+           env HOME=/home/agent USER=agent TERM=xterm-256color)
 as_agent() {
-  setpriv --reuid=agent --regid=agent --init-groups \
-    env HOME=/home/agent USER=agent TERM=xterm-256color "$@"
+  "${agent_cmd[@]}" "$@"
 }
+
+# An explicit override wins over the persisted choice. With neither, use T3.
+backend=${AGENT_BACKEND:-}
+if [[ -z $backend ]]; then
+  backend=t3
+  if [[ -f /data/backend ]]; then backend=$(as_agent cat /data/backend); fi
+fi
+case "$backend" in
+  t3)
+    # Replace this shell so tini forwards TERM to the T3 launcher.
+    exec "${agent_cmd[@]}" /usr/local/bin/start-t3
+    ;;
+  claude-rc) ;;
+  *) echo "Expected backend t3 or claude-rc" >&2; exit 64 ;;
+esac
 
 # 200x50: Claude's TUI misrenders at tmux's detached default width.
 as_agent tmux new-session -d -s claude -x 200 -y 50 /usr/local/bin/claude-loop

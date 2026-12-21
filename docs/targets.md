@@ -190,12 +190,12 @@ found on the Q6A but rpi3_64 had the identical latent gap.
 
 ## agent-dev-board flavor
 
-A dragon_q6a or rubik_pi3 firmware that hosts Claude Code agent containers
-instead of Home Assistant Core. The rest of the stack (apps, MQTT broker,
+The agent variant starts [T3 Code](agent-dev-board.md#t3-code-on-a-trusted-lan)
+with Claude Code by default and skips Home Assistant Core. The rest of the stack (apps, MQTT broker,
 podman) is unchanged. It is selected at build time by `VAGUS_FLAVOR=agent-dev-board`; an
 unknown value fails the build.
 
-Root by design: on this flavor the Claude agent (the orchestrator container
+Root by design: on this flavor the board agent (the orchestrator container
 and, through it, its workers) has full root access to the board, through
 Erlang distribution and podman. That is intentional and desired: a hardware
 task may need kernel modules loaded, devices handed over, network interfaces

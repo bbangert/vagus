@@ -1,17 +1,29 @@
 # Agent images
 
 - `agent-base` — Claude Code (native installer) plus the BEAM toolchain, built `FROM` a `hexpm/elixir` tag.
-- `agent-orchestrator` — the base plus the orchestrator entrypoint, loop, and the `vagus` and `worker-config` helpers. Its `BASE` build arg is the base image ref.
+- `agent-orchestrator` — the base plus T3 Code (default), the Claude Remote Control fallback, and the `vagus` and `worker-config` helpers. Its `BASE` build arg is the base image ref.
 
 Both are `linux/arm64` only and published to `ghcr.io/bbangert/vagus-agent-base` and `ghcr.io/bbangert/vagus-agent-orchestrator`. Boards only build thin per-task layers on top.
 
 ## Size
 
-The budget is 2 GB. Measured: the base is 739 MB as docker reports it and 752 MB as podman reports it on the board; the orchestrator adds about 16 KB.
+The budget is 2 GB. Measured: the base is 739 MB as docker reports it and 752 MB as podman reports it on the board; the T3 orchestrator measured 1.27 GB on the Rubik Pi 3.
 
 ## Publishing
 
 Push a tag `images-vX.Y.Z` (publishes `X.Y.Z`, `sha-<short>` and `latest`), or run the `images` workflow manually with a `tag` input (publishes that tag and `sha-<short>`, never `latest`).
+
+Publish the pinned orchestrator image before releasing firmware that uses it.
+Run `scripts/device/agent-backends.sh IMAGE` on a Podman host with jq and
+ARM64 support to exercise the default, fallback, SSH listener and state
+persistence. Pass a second image argument to exercise an upgrade from that
+release, for example `ghcr.io/bbangert/vagus-agent-orchestrator:0.4.0`.
+
+## Bumping T3 Code
+
+Update `T3_VERSION` and the corresponding Linux ARM64 archive digest
+`T3_SHA256` in `agent-orchestrator/Containerfile` together. Test first
+startup and reuse of a populated data directory.
 
 ## Claude Code version
 
