@@ -13,9 +13,9 @@ The budget is 2 GB. Measured: the base is 739 MB as docker reports it and 752 MB
 
 Push a tag `images-vX.Y.Z` (publishes `X.Y.Z`, `sha-<short>` and `latest`), or run the `images` workflow manually with a `tag` input (publishes that tag and `sha-<short>`, never `latest`).
 
-## Bumping Claude Code
+## Claude Code version
 
-Edit `ARG CLAUDE_VERSION` in `images/agent-base/Containerfile`, confirm the native installer offers that version, then tag a new `images-v*`.
+Claude Code is not pinned. The build seeds whatever the native installer serves (`CLAUDE_CHANNEL=latest`) and the auto-updater stays on, so a running container updates itself and a new Claude needs no new image. Pass `--build-arg CLAUDE_CHANNEL=stable` or an exact version for a build that needs one.
 
 ## Python pins
 

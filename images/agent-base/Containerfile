@@ -27,7 +27,7 @@ RUN python3 -m venv /opt/venv \
 
 FROM docker.io/library/debian:${DEBIAN_TAG}
 
-ARG CLAUDE_VERSION=2.1.346
+ARG CLAUDE_CHANNEL=latest
 ARG VERIFY_CLAUDE=1
 
 # libtinfo6/libstdc++6 (beam.smp), libssl3 (crypto NIF), zlib1g, libsctp1 (gen_sctp).
@@ -68,24 +68,23 @@ COPY --from=pybuild --chown=1000:1000 /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
 RUN python3 -c 'import serial, bleak, usb, pyftdi, edlclient' && edl --help >/dev/null
 
+# Only seeds a version: the auto-updater stays on and writes under /home/agent/.local,
+# which lives in the container layer, so a recreated container starts from the image's
+# version again until the updater runs.
 USER agent
-RUN curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_VERSION"
+RUN curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_CHANNEL"
 
 # Symlink so root and non-login `podman exec` find it without the user PATH.
 USER root
 RUN ln -s /home/agent/.local/bin/claude /usr/local/bin/claude
 
-# The pin must not drift at runtime.
-ENV DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1
 ENV PATH=/home/agent/.local/bin:$PATH
 
 # Guarded so a QEMU cross build, where the native binary may not execute, can skip it.
-# The output is `<version> (Claude Code)`; matching the version plus its space keeps
-# 2.1.3460 from passing for 2.1.346.
 RUN if [ "$VERIFY_CLAUDE" = 1 ]; then \
       v=$(claude --version); \
-      case "$v" in "$CLAUDE_VERSION "*) ;; \
-        *) echo "claude version mismatch: wanted $CLAUDE_VERSION, got $v" >&2; exit 1 ;; esac; \
+      case "$v" in *"(Claude Code)") ;; \
+        *) echo "unexpected claude --version output: $v" >&2; exit 1 ;; esac; \
     fi
 
 USER agent

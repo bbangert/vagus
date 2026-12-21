@@ -25,9 +25,10 @@ would never start. Elsewhere its config is unchanged.
 distribution: it gets the node name and cookie and can run any Elixir on the
 node. There is no scoped API in between.
 
-**D2, hybrid images.** A fat base image (glibc, arm64, pinned Claude Code,
-the hardware tools) is built in CI and published to ghcr. Per-task layers are
-thin and built on the board with `podman build`.
+**D2, hybrid images.** A fat base image (glibc, arm64, Claude Code
+seeded at build and self-updating, the hardware tools) is built in CI and
+published to ghcr. Per-task layers are thin and built on the board with
+`podman build`.
 
 **D3, one login holder.** Only the orchestrator holds the claude.ai login and
 runs Remote Control. Workers are headless `claude -p` and get a copy of the
