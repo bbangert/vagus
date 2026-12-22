@@ -520,13 +520,13 @@ defmodule Vagus.AppTest do
       end)
     end
 
-    test "installs the embedded config" do
+    test "upgrades the Remote Control orchestrator to the embedded T3 image" do
       {:ok, builtin} = Vagus.App.Units.builtin_config("agent_orchestrator")
       assert Store.get("agent_orchestrator") == :error
-      install_app(%{builtin | version: "0.0.9"}, state: :started)
+      install_app(%{builtin | version: "0.4.0"}, state: :started)
 
-      assert {:ok, %{from: "0.0.9", to: to}} = App.update("agent_orchestrator", [])
-      assert to == builtin.version
+      assert {:ok, %{from: "0.4.0", to: to}} = App.update("agent_orchestrator", [])
+      assert to == "0.5.0"
       assert {:ok, %{config: %{version: ^to}, state: :started}} = app_info("agent_orchestrator")
     end
 

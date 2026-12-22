@@ -1,7 +1,8 @@
 # Agent dev board
 
 The agent-dev-board flavor of the dragon_q6a, rubik_pi3, rock_4d, ha_green and
-recomputer_rk3576 firmware runs Claude Code on the board instead of Home Assistant Core. Build, OTA and how to tell a
+recomputer_rk3576 firmware runs T3 Code with Claude Code on the board.
+Home Assistant Core is disabled. Build, OTA and how to tell a
 board's flavor are in [targets.md](targets.md#agent-dev-board-flavor).
 
 On a firmware built without the D-Bus daemon the built-in orchestrator is installed
@@ -15,8 +16,8 @@ would never start. Elsewhere its config is unchanged.
    and installs and starts one app, `agent_orchestrator`.
 2. **The agents.** The orchestrator app
    (`ghcr.io/bbangert/vagus-agent-orchestrator`) holds the board's one
-   claude.ai login and runs a Remote Control session the owner drives from
-   claude.ai. For each task it creates worker containers from
+   claude.ai login and starts T3 Code by default. The owner pairs a desktop
+   with the board. For each task the orchestrator creates worker containers from
    `ghcr.io/bbangert/vagus-agent-base` and runs headless Claude in them.
 
 ## Owner decisions
@@ -31,7 +32,7 @@ published to ghcr. Per-task layers are thin and built on the board with
 `podman build`.
 
 **D3, one login holder.** Only the orchestrator holds the claude.ai login and
-runs Remote Control. Workers are headless `claude -p` and get a copy of the
+runs the selected backend. Workers are headless `claude -p` and get a copy of the
 login in a config dir of their own. No two live sessions share a config dir,
 and no agent container has an `ANTHROPIC_API_KEY`. When the owner wants to
 drive a worker directly, the orchestrator can start an interactive one that
@@ -318,30 +319,100 @@ Until someone runs `drop/0`, anyone on the LAN can take the key and get root,
 however long the board sits unclaimed. That is accepted: the board is
 expendable and never on an untrusted network.
 
-## Logging in
+## T3 Code on a trusted LAN
 
-The login is done once per board by the owner. It is a paste-code flow. From
-IEx over ssh:
+New installs use T3 Code by default starting with orchestrator image 0.5.0.
+The worker image still uses headless Claude. Existing installs retain their
+installed image across firmware updates. Once the firmware includes the
+0.5.0 pin and the image is published, the owner can update an older install
+from IEx with `Vagus.App.update("agent_orchestrator", [])`.
+
+If the board already runs a standalone T3 pilot, disable its boot patch
+and stop its container before upgrading. Back up and copy its `t3`
+and `tunnel` directories into the protected orchestrator's persistent data
+directory before updating. Check that neither destination already exists.
+Keep the protected app's own `claude` directory. Running both T3 servers
+would cause a port conflict.
+
+T3 runs as `agent` on the host network. Port 3773 (`T3_PORT`) accepts LAN
+connections. Keep it on a trusted network. A paired operator can run commands
+with board root authority through `vagus`. Do not forward this port to the
+internet. T3 state and client authorizations live under `/data/t3`. The
+project is `/work`, which is ephemeral. Keep durable files under `/data`.
+Fresh installations select Claude Sonnet 4.6 and use the existing board
+Claude login and memory MCP configuration. Desktop provider credentials
+are separate. Claude workers still need the board login.
+
+Once the server is ready, use a private owner console to name and pair it.
 
 ```elixir
-cmd("podman exec -it --user agent -e HOME=/home/agent addon_agent_orchestrator claude auth login")
+t3 = fn args ->
+  System.cmd("podman", ~w(exec --user agent -e HOME=/home/agent addon_agent_orchestrator t3) ++ args)
+end
+t3.(["environment", "name", "Rubik Pi 3"])
+t3.(["pair"])
 ```
 
-This is the one `addon_`-named container the agent may touch, because Vagus
-owns it. Always use `--user agent`. As root, the 0600 credentials file is
-written where the agent cannot read it.
+Open the short-lived app link on the desktop. Keep pairing output out of
+logs and chat. Desktop agent delegation requires a separate authorization
+under Settings → Environments → Linked environments. T3 rejects the plain
+HTTP LAN address for delegation. Use trusted HTTPS, Tailscale or a local
+loopback endpoint forwarded over SSH. The stock Nerves SSH service disables
+TCP forwarding, so a tunnel needs a separate forwarding service. Keep the
+tunnel running while the link is in use. Mint a fresh pairing code for each
+client, choose approval-required and leave reverse linking off. See [T3 remote access](https://t3.codes/docs/remote-access).
+Verify a new Claude thread can run `vagus ping` and see the memory tools.
+After replacement, check the same environment name and thread history.
 
-`cmd/1` has no TTY and does not pass stdin through, so the paste prompt cannot
-be answered there. The route that worked is to run the same command in a tmux
-window inside the container (as `--user agent`), read the URL with
-`tmux capture-pane`, and type the code with `tmux send-keys`. Check it with
-`claude auth status --json`, which should show `authMethod: "claude.ai"`.
-Remote Control connects on the loop's next start.
+### Optional SSH tunnel for linked environments
 
-The login expires like any other: the CLI warns 3 days ahead, and the same
-procedure renews it.
+The orchestrator can run an unprivileged forwarding service. To enable it,
+use the board project's terminal as `agent` on a trusted network. Create
+`/data/tunnel` with mode 0700, then put a dedicated desktop **public** key
+in `/data/tunnel/authorized_keys` with mode 0600. Keep the private key on
+the desktop. The listener starts at the next container start and generates
+a persistent host key. It accepts public keys on port 13722 and permits
+local forwarding to the T3 port only. Shell and subsystem sessions are
+disabled.
 
-## Remote Control
+From an authenticated board console, read the public host key with
+`System.cmd("podman", ~w(exec --user agent addon_agent_orchestrator cat /data/tunnel/host.pub))`.
+Pin that key under `[BOARD]:13722` in the desktop's SSH known_hosts file,
+substituting the board hostname for BOARD. Then run on the desktop:
+
+```sh
+ssh -NT -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+  -i ~/.ssh/vagus-t3 -p 13722 -L 127.0.0.1:32773:127.0.0.1:3773 agent@BOARD
+```
+
+Use `http://127.0.0.1:32773` for the linked environment. The tunnel does
+not close the direct LAN listener. To disable forwarding, remove the
+authorized_keys file and restart the container at the next planned boot.
+
+## Claude login
+
+Pair T3 first. In the board project's T3 terminal, run `claude auth login`
+as `agent`, complete the login and check `claude auth status --json`.
+Expect `authMethod` to be `claude.ai`. Start a new Claude thread after login.
+Use the same procedure to renew the login. From a host shell with a TTY,
+the equivalent command is
+`podman exec -it --user agent -e HOME=/home/agent addon_agent_orchestrator claude auth login`.
+IEx `cmd/1` cannot answer interactive prompts.
+
+## Claude Remote Control fallback
+
+To select Remote Control, run this as the board owner from IEx before the
+next planned boot or app update. The protected app cannot be restarted
+through the app API.
+
+```elixir
+System.cmd("podman", ~w(exec --user agent addon_agent_orchestrator sh -c) ++ ["echo claude-rc > /data/backend"])
+```
+
+Remove `/data/backend` inside the container or write `t3` there to return
+to T3. Both choices preserve the T3 environment. A nonempty `AGENT_BACKEND`
+overrides the file for standalone containers. Unknown values fail startup.
+In fallback mode use the existing tmux session for interactive Claude login.
 
 `claude-loop` runs plain `claude remote-control` in `/work`. If the previous
 server stopped within about four hours (Claude Code's own record), that brings

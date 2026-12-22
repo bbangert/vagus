@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${T3CODE_HOME:?}"
+umask 077
+cd /work
+
+# The default T3 project uses Codex, but this image ships Claude. Only
+# initialize a fresh environment, so clearing a setting stays effective.
+if [[ ! -d $T3CODE_HOME/userdata ]]; then
+  mkdir -p "$T3CODE_HOME/userdata"
+  echo '{"defaultModelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-6"}}' \
+    > "$T3CODE_HOME/userdata/settings.json"
+fi
+
+# Startup prints a pairing URL. Keep it out of Podman logs and mint a
+# fresh one with t3 pair when needed.
+server=(t3 --no-browser --lan --port "${T3_PORT:-3773}" --auto-bootstrap-project-from-cwd /work)
+if [[ ! -f /data/tunnel/authorized_keys ]]; then
+  exec "${server[@]}" >/dev/null
+fi
+
+# A provisioned key enables forwarding only. No shell, SFTP, remote
+# forwarding, or connections to any other board service.
+tunnel=/data/tunnel
+[[ -f $tunnel/host ]] || ssh-keygen -q -t ed25519 -N '' -f "$tunnel/host"
+/usr/sbin/sshd -D -e -f /dev/null -h "$tunnel/host" \
+  -p 13722 -o "PidFile=$tunnel/pid" -o "AuthorizedKeysFile=$tunnel/authorized_keys" \
+  -o AllowUsers=agent -o AuthenticationMethods=publickey -o MaxSessions=0 \
+  -o AllowTcpForwarding=local -o "PermitOpen=127.0.0.1:${T3_PORT:-3773}" \
+  -o AllowStreamLocalForwarding=no -o AllowAgentForwarding=no &
+sshd=$!
+"${server[@]}" >/dev/null &
+server_pid=$!
+stop() {
+  trap - TERM INT
+  kill "$sshd" "$server_pid" 2>/dev/null || true
+  wait || true
+}
+trap 'stop; exit 0' TERM INT
+# Restart the pair together if either process exits unexpectedly.
+wait -n || true
+stop
+exit 1

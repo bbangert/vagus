@@ -216,6 +216,6 @@ You may replace whole modules in the running Vagus node. Patches live in
   except that one task's work dir and its config dir.
 
 ## Logs
-- This loop: `/data/claude-loop.log`.
+- Claude Remote Control only: `/data/claude-loop.log`.
 - The board: `vagus eval 'Vagus.Diagnostics.ring_grep("pattern")'` (list of lines), or
   `vagus eval 'RingLogger.next()'` (prints here, returns `:ok`).

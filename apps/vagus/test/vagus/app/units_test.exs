@@ -204,7 +204,7 @@ defmodule Vagus.App.UnitsTest do
                slug: "agent_orchestrator",
                name: "Agent orchestrator",
                image: "ghcr.io/bbangert/vagus-agent-orchestrator",
-               version: "0.3.0",
+               version: "0.5.0",
                backend: :container,
                startup: "application",
                boot: "auto",
@@ -224,10 +224,10 @@ defmodule Vagus.App.UnitsTest do
       assert {:ok, expected} =
                Config.parse(%{
                  "name" => "Agent orchestrator",
-                 "version" => "0.3.0",
+                 "version" => "0.5.0",
                  "slug" => "agent_orchestrator",
                  "description" =>
-                   "Claude Code orchestrator for the agent-dev-board, on the board's own node.",
+                   "T3 Code orchestrator for the agent-dev-board, on the board's own node.",
                  "arch" => ["aarch64"],
                  "image" => "ghcr.io/bbangert/vagus-agent-orchestrator",
                  "startup" => "application",

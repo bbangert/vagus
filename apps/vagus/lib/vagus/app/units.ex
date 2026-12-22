@@ -177,9 +177,9 @@ defmodule Vagus.App.Units do
   # serves none; the crash-restart flag is a per-install setting.
   @agent_orchestrator %{
     "name" => "Agent orchestrator",
-    "version" => "0.3.0",
+    "version" => "0.5.0",
     "slug" => "agent_orchestrator",
-    "description" => "Claude Code orchestrator for the agent-dev-board, on the board's own node.",
+    "description" => "T3 Code orchestrator for the agent-dev-board, on the board's own node.",
     "arch" => ["aarch64"],
     "image" => "ghcr.io/bbangert/vagus-agent-orchestrator",
     "startup" => "application",
