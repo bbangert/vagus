@@ -308,8 +308,17 @@ defmodule Vagus.API.AdminPanel do
 
   # `Plug.Parsers.init/1` only normalizes options into an opaque tuple, so
   # computing it once at compile time is safe.
+  #
+  # Since plug 1.21 `:length` caps only what is kept in memory (part headers
+  # and non-file fields) and `:file_length` caps the spooled file parts, so
+  # the framing allowance doubles as the in-memory cap and the file cap keeps
+  # the same headroom above `DSP.max_bytes/0` as the old single cap did.
   @dsp_parser_opts Plug.Parsers.init(
-                     parsers: [{:multipart, length: DSP.max_bytes() + @multipart_framing}],
+                     parsers: [
+                       {:multipart,
+                        length: @multipart_framing,
+                        file_length: DSP.max_bytes() + @multipart_framing}
+                     ],
                      pass: []
                    )
 
