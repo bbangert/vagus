@@ -709,6 +709,35 @@ defmodule Vagus.API.AdminPanelTest do
       assert {:configured, %{arch: "V73"}} = DSP.status()
     end
 
+    # plug 1.21 caps uploaded files (`:file_length`) and in-memory parts
+    # (`:length`) separately; these two pin which cap applies to which part.
+    test "a valid skel larger than the 64KB in-memory cap is stored", %{
+      session: session,
+      token: token
+    } do
+      big = skel("V68") <> :binary.copy(<<0>>, 256 * 1024)
+      conn = upload(token, session, part("skel", "libQnnHtpV68Skel.so", big))
+
+      assert conn.status == 200
+      assert {:configured, %{arch: "V68"}} = DSP.status()
+    end
+
+    test "non-file fields over the 64KB in-memory cap are refused", %{
+      session: session,
+      token: token
+    } do
+      field =
+        "--#{@boundary}\r\n" <>
+          ~s(content-disposition: form-data; name="note"\r\n\r\n) <>
+          String.duplicate("a", 80 * 1024) <> "\r\n"
+
+      conn =
+        upload(token, session, field <> part("skel", "libQnnHtpV68Skel.so", skel("V68")))
+
+      assert conn.status == 400
+      assert DSP.status() == :not_configured
+    end
+
     test "a host library re-renders with a reason and stores nothing", %{
       session: session,
       token: token,
