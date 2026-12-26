@@ -3711,8 +3711,15 @@ defmodule Vagus.API.Router do
   # old 256MB limit. `config/target.exs` sets `PLUG_TMPDIR=/root/tmp` via
   # erlinit, putting the spool on ext4 (28.8G, 17.5G free on the rpi3);
   # 2GB then leaves room for the `File.cp/2` copy of the same tar beside it.
+  #
+  # Since plug 1.21 the two bounds are split: `:file_length` caps the parts
+  # spooled to `Plug.Upload` files (the tar, 2GB as above) and `:length`
+  # caps only the parts kept in memory. The handler reads nothing but the
+  # upload, so in-memory form fields get a 1MB cap rather than 2GB of RAM.
   @multipart_parser_opts Plug.Parsers.init(
-                           parsers: [{:multipart, length: 2_147_483_648}],
+                           parsers: [
+                             {:multipart, length: 1_000_000, file_length: 2_147_483_648}
+                           ],
                            pass: []
                          )
 

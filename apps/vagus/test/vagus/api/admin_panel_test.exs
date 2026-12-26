@@ -806,17 +806,18 @@ defmodule Vagus.API.AdminPanelTest do
       session: session,
       token: token
     } do
-      {roots, suffix} = :persistent_term.get(Plug.Upload)
+      # A plain list of roots since plug 1.21 (a `{roots, suffix}` tuple before).
+      roots = :persistent_term.get(Plug.Upload)
 
       blocker =
         Path.join(System.tmp_dir!(), "vagus_no_spool_#{System.unique_integer([:positive])}")
 
       File.write!(blocker, "")
 
-      :persistent_term.put(Plug.Upload, {[blocker], suffix})
+      :persistent_term.put(Plug.Upload, [blocker])
 
       on_exit(fn ->
-        :persistent_term.put(Plug.Upload, {roots, suffix})
+        :persistent_term.put(Plug.Upload, roots)
         File.rm_rf!(blocker)
       end)
 
