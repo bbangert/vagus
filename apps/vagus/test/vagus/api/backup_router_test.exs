@@ -555,6 +555,47 @@ defmodule Vagus.API.BackupRouterTest do
       assert {:ok, _entry} = Backups.get("up1")
     end
 
+    # plug 1.21 caps uploaded files (`:file_length`) and in-memory parts
+    # (`:length`) separately; these two pin which cap applies to which part.
+    test "a valid backup larger than the 1MB in-memory cap is accepted" do
+      spec = %{slug: "up2", name: "Uploaded big", addons: [], supervisor_version: "2026.07.3"}
+      to = Path.join(System.tmp_dir!(), "vagus-up2-#{System.unique_integer([:positive])}.tar")
+      {:ok, ^to} = Vagus.Backup.create(spec, date: "2026-07-21T00:00:00Z", to: to)
+      {:ok, members} = :erl_tar.extract(String.to_charlist(to), [:memory])
+      File.rm!(to)
+
+      padding = {~c"padding.bin", :crypto.strong_rand_bytes(2 * 1024 * 1024)}
+      tar = raw_tar(Enum.map([padding | members], fn {n, c} -> {List.to_string(n), c} end))
+      assert byte_size(tar) > 1_000_000
+
+      conn =
+        multipart_conn("/backups/new/upload", [
+          {:file, "file", "backup.tar", "application/tar", tar}
+        ])
+        |> put_req_header("authorization", "Bearer #{Vagus.API.Token.get()}")
+        |> Vagus.API.Router.call(@opts)
+
+      assert conn.status == 200
+      assert body(conn)["data"]["slug"] == "up2"
+    end
+
+    test "non-file fields over the 1MB in-memory cap -> 413" do
+      conn =
+        multipart_conn("/backups/new/upload", [
+          {:field, "note", String.duplicate("a", 1_100_000)}
+        ])
+        |> put_req_header("authorization", "Bearer #{Vagus.API.Token.get()}")
+
+      {Plug.Adapters.Test.Conn, %{ref: ref}} = conn.adapter
+
+      # Raised from inside the route, so Plug.Router wraps it on the reraise.
+      assert %Plug.Conn.WrapperError{reason: %Plug.Parsers.RequestTooLargeError{}} =
+               catch_error(Vagus.API.Router.call(conn, @opts))
+
+      assert_received {^ref, {413, _headers, resp_body}}
+      assert Jason.decode!(resp_body)["message"] == "request body too large"
+    end
+
     test "garbage bytes inside a real multipart body -> 400" do
       garbage = :crypto.strong_rand_bytes(256)
 
