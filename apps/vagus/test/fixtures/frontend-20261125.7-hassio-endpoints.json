@@ -1,6 +1,6 @@
 {
-  "_frontend": "20261125.5",
-  "_source": "home-assistant/frontend src/**/*.ts at tag 20261125.5",
+  "_frontend": "20261125.7",
+  "_source": "home-assistant/frontend src/**/*.ts at tag 20261125.7",
   "endpoints": [
     {
       "method": "UNKNOWN",
