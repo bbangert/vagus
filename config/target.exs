@@ -77,6 +77,12 @@ authorized_keys =
 config :nerves_ssh,
   authorized_keys: authorized_keys
 
+# One large write is amplified ~80x in memory by OTP's ssh_cli/prim_tty (issue
+# #166), so `ssh board '<expr>'` runs through Vagus.SSHExec, which chunks
+# writes. nerves_ssh only converts a top-level `{m, f, a}` override to a fun,
+# so the `{:direct, fun}` value uses a remote capture instead.
+config :nerves_ssh, daemon_option_overrides: [exec: {:direct, &Vagus.SSHExec.run/1}]
+
 # Nerves exposes no config key for this: fwup.conf reads it from the
 # environment of `mix firmware`, so it must be exported here (this file is
 # evaluated in that process). CI passes the full sha; local builds fall back
