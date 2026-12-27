@@ -183,4 +183,136 @@ defmodule Vagus.Host.ShutdownTest do
     assert_received :runtime_called
     assert log =~ "apps stopped 0/0, core :ok"
   end
+
+  describe "halt backstop" do
+    setup ctx do
+      test_pid = ctx.test_pid
+
+      base = [
+        orchestrator: reporting(test_pid),
+        resume: ctx.resume,
+        halt_backstop_ms: 20,
+        halt: fn -> send(test_pid, {:halted, Process.group_leader()}) end
+      ]
+
+      {:ok, base: base}
+    end
+
+    defp spawn_blocked(opts, test_pid) do
+      blocked = fn ->
+        send(test_pid, :runtime_entered)
+
+        receive do
+        end
+      end
+
+      caller = spawn(fn -> Shutdown.reboot([runtime_reboot: blocked] ++ opts) end)
+      ref = Process.monitor(caller)
+      on_exit(fn -> Process.exit(caller, :kill) end)
+      assert_receive :runtime_entered, 1_000
+      {caller, ref}
+    end
+
+    defp kill_and_wait(caller, ref) do
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^caller, _}, 1_000
+    end
+
+    test "a runtime call that never returns is halted after the backstop bound", ctx do
+      log =
+        capture_log(fn ->
+          {caller, ref} = spawn_blocked(ctx.base, ctx.test_pid)
+          assert_receive {:halted, group_leader}, 1_000
+          assert group_leader == Process.whereis(:init)
+          kill_and_wait(caller, ref)
+        end)
+
+      assert log =~ "still alive"
+    end
+
+    test "a diagnostics call that never returns does not hold the halt", ctx do
+      test_pid = ctx.test_pid
+
+      hang = fn _kind, _ms ->
+        send(test_pid, {:diagnosing, self()})
+
+        receive do
+        end
+      end
+
+      opts = [diagnostics: hang, diagnostics_ms: 20] ++ ctx.base
+      {caller, ref} = spawn_blocked(opts, test_pid)
+
+      assert_receive {:diagnosing, diag_pid}, 1_000
+      on_exit(fn -> Process.exit(diag_pid, :kill) end)
+      assert_receive {:halted, _}, 1_000
+
+      Process.exit(diag_pid, :kill)
+      kill_and_wait(caller, ref)
+    end
+
+    test "a disarm during the diagnostics is honored", ctx do
+      test_pid = ctx.test_pid
+
+      linger = fn _kind, _ms ->
+        send(test_pid, {:diagnosing, self()})
+
+        receive do
+        end
+      end
+
+      failing = fn ->
+        send(test_pid, {:runtime_entered, self()})
+
+        receive do
+          :fail -> raise "runtime exploded"
+        end
+      end
+
+      opts = [runtime_reboot: failing, diagnostics: linger, diagnostics_ms: 5_000] ++ ctx.base
+      caller = spawn(fn -> Shutdown.reboot(opts) end)
+      caller_ref = Process.monitor(caller)
+      on_exit(fn -> Process.exit(caller, :kill) end)
+
+      assert_receive {:runtime_entered, ^caller}, 1_000
+      assert_receive {:diagnosing, diag_pid}, 1_000
+      on_exit(fn -> Process.exit(diag_pid, :kill) end)
+      diag_ref = Process.monitor(diag_pid)
+
+      send(caller, :fail)
+      assert_receive {:DOWN, ^caller_ref, :process, ^caller, _}, 1_000
+      refute_receive {:halted, _}, 200
+      assert_receive {:DOWN, ^diag_ref, :process, ^diag_pid, _}, 1_000
+    end
+
+    test "the backstop survives the caller being killed mid-handoff", ctx do
+      {caller, ref} = spawn_blocked([halt_backstop_ms: 300] ++ ctx.base, ctx.test_pid)
+      kill_and_wait(caller, ref)
+      refute_received {:halted, _}
+      assert_receive {:halted, _}, 2_000
+    end
+
+    test "a runtime call that raises disarms the backstop", ctx do
+      opts = [runtime_reboot: fn -> raise "runtime exploded" end] ++ ctx.base
+
+      assert_raise RuntimeError, "runtime exploded", fn -> Shutdown.reboot(opts) end
+      refute_receive {:halted, _}, 100
+    end
+
+    test "the backstop is not armed during the stop stages", ctx do
+      slow = fn _budget_ms ->
+        Process.sleep(150)
+        @stopped
+      end
+
+      opts = [orchestrator: slow, runtime_reboot: fn -> :ok end] ++ ctx.base
+      assert Shutdown.reboot(opts) == :ok
+      refute_receive {:halted, _}, 100
+    end
+
+    test "a runtime call that returns disarms the backstop", ctx do
+      assert Shutdown.reboot([runtime_reboot: fn -> :ok end] ++ ctx.base) == :ok
+      refute_receive {:halted, _}, 100
+    end
+  end
 end
