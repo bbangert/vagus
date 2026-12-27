@@ -351,7 +351,8 @@ flight:
    `/addons/self/info` first and a refused connection exits it for good. In
    the agent-dev-board flavor `dist` sits between `network` and `api`; a gate
    answering `{:fatal, reason}` halts the boot there, logged, and so does
-   `dist` running out of tries;
+   `dist` running out of tries (a missing LAN address is not a try: it is
+   waited out until one exists);
 4. one engine listing of running app containers, taken right after the
    `engine` gate (`:unknown` if it fails) and carried through the stages;
 5. the stages `initialize`, `system`, `services`, `core`, `application`

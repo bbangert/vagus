@@ -27,8 +27,10 @@ defmodule Vagus.App.Orchestrator do
        name carries the LAN address) and `api`, so the orchestrator app finds
        the session exported when its stage comes. A gate answering
        `{:fatal, reason}` halts the boot there, logged, and so does `dist`
-       running out of tries: the flavor is no use without it. A halted boot
-       starts nothing more, and sends no `startup: complete`. After `api`,
+       running out of tries: the flavor is no use without it. A missing LAN
+       address does not count as a try: it is waited out until one exists,
+       however long WiFi provisioning takes. A halted boot starts nothing
+       more, and sends no `startup: complete`. After `api`,
        each installed one of `retired_apps` (apps the firmware does not
        ship) is uninstalled, container and data dir included; one that fails
        is logged and tried again next boot;
@@ -534,13 +536,27 @@ defmodule Vagus.App.Orchestrator do
   defp in_stage?(entry, :native, units), do: units.native?.(entry)
   defp in_stage?(entry, stage, _units), do: Map.get(@stage_of, entry.config.startup) == stage
 
-  defp gate(name, check, cfg, tries) do
+  defp gate(name, check, cfg, tries, waited \\ 0) do
     case run_bounded(check, cfg.gate_timeout) do
       :ok ->
         Logger.info("Boot: gate #{name} passed")
 
       {:fatal, reason} ->
         halt_boot(name, reason)
+
+      # The tries bound a bring-up; a missing address is a wait that lasts until
+      # one exists, with no bound when a person has to provision WiFi.
+      {:error, :no_address} = failure when name in @required_gates ->
+        message = "Boot: gate #{name} waiting for a LAN address (#{inspect(failure)})"
+
+        cond do
+          waited == 0 -> Logger.info(message)
+          rem(waited, cfg.gate_tries) == 0 -> Logger.warning(message)
+          true -> :ok
+        end
+
+        checkpoint(cfg.gate_interval)
+        gate(name, check, cfg, 1, waited + 1)
 
       failure when tries >= cfg.gate_tries and name in @required_gates ->
         Logger.warning("Boot: gate #{name} failing after #{tries} tries (#{inspect(failure)})")
@@ -554,7 +570,7 @@ defmodule Vagus.App.Orchestrator do
       failure ->
         if tries == 1, do: Logger.info("Boot: waiting on gate #{name} (#{inspect(failure)})")
         checkpoint(if name == :tree, do: cfg.tree_interval, else: cfg.gate_interval)
-        gate(name, check, cfg, tries + 1)
+        gate(name, check, cfg, tries + 1, waited)
     end
   end
 
