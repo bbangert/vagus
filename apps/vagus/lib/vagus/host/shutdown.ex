@@ -94,8 +94,11 @@ defmodule Vagus.Host.Shutdown do
   the VM. This module therefore arms a 60 s `:erlang.halt/2` whose process has
   `init` as group leader. OTP's `-shutdown_time` is no substitute: it only
   bounds init's application-stop phase and does nothing when `:init.stop/0` is
-  never reached. A poweroff that hits the backstop without `erlinit` having
-  been told comes back as a reboot. A raw `Nerves.Runtime.reboot/0` or
+  never reached. The backstop bounds the application-stop phase, not init's
+  final port-close and halt: init kills every remaining process, this one
+  included, before that, so that phase is left to `erlinit` and the
+  hardware watchdog. A poweroff that hits the backstop without `erlinit`
+  having been told comes back as a reboot. A raw `Nerves.Runtime.reboot/0` or
   `:init.stop()` from IEx still bypasses it (see "The known gap").
 
   ## Watchdog stand-down
@@ -122,11 +125,12 @@ defmodule Vagus.Host.Shutdown do
 
   `300_000` ms bounds the whole stop sequence, well under the 10-minute halt
   `nerves_runtime` arms after `:init.stop/0`, which is not itself reliable
-  (see "Halt backstop"). It is split three ways: the `application` apps stopped ahead of Core (35 s per app, all at
-  once), then Core until a deadline that keeps the same 35 s plus a 5 s
-  margin back for the `initialize`, `system` and `services` apps stopped
-  after it. Those run Core's dependencies, MQTT among them, so they must
-  always get their stop. Core's worst-case stop (260 s,
+  (see "Halt backstop"). It is split three ways: the `application` apps
+  stopped ahead of Core (35 s per app, all at once), then Core until a
+  deadline that keeps the same 35 s plus a 5 s margin back for the
+  `initialize`, `system` and `services` apps stopped after it. Those run
+  Core's dependencies, MQTT among them, so they must always get their stop.
+  Core's worst-case stop (260 s,
   `@fallback_stop_timeout_s` in `Vagus.Core.Lifecycle`) is cut short by
   however long the apps ahead of it took; past its deadline Core is left
   stopping. The per-app and Core busy budgets are the orchestrator's
@@ -251,12 +255,6 @@ defmodule Vagus.Host.Shutdown do
 
     pid =
       spawn(fn ->
-        # An application master kills every process whose group leader it is
-        # when its application stops; an inherited one would take the backstop
-        # down before a later application's stall.
-        with init when is_pid(init) <- Process.whereis(:init),
-             do: Process.group_leader(self(), init)
-
         receive do
           {:disarm, ^ref} ->
             :ok
@@ -269,6 +267,13 @@ defmodule Vagus.Host.Shutdown do
             end
         end
       end)
+
+    # An application master kills every process whose group leader it is when
+    # its application stops; an inherited one would take the backstop down
+    # before a later application's stall. Set here so it holds before the
+    # caller can start the handoff.
+    with init when is_pid(init) <- Process.whereis(:init),
+         do: Process.group_leader(pid, init)
 
     {pid, ref}
   catch
