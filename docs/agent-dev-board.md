@@ -458,8 +458,9 @@ puts them back if they are missing. Within that:
 
 - the watchdog gives up after 5 consecutive restarts, leaving the app stopped
   until the next boot;
-- a boot whose `dist` gate fails, or runs out of tries, halts there, and the
-  app is not started until the next boot;
+- a boot whose `dist` gate fails, or runs out of tries (a missing LAN address
+  is not a try, and is waited out), halts there, and the app is not started
+  until the next boot;
 - the install pulls an image beside the boot, so a pull that fails (an
   offline first boot) leaves no app until a later boot's install succeeds.
 

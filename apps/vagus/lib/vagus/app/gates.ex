@@ -107,7 +107,9 @@ defmodule Vagus.App.Gates do
   as is an exit; a raise, a throw or any other failure is `{:fatal, reason}`
   and halts the boot, since `Vagus.Dist` wants a reboot rather than a retry
   after a failed bring-up. Running out of tries halts it too
-  (`Vagus.App.Orchestrator`).
+  (`Vagus.App.Orchestrator`), but a missing lease never counts as a try:
+  that wait lasts until an address exists, however long WiFi provisioning
+  takes.
 
   The bring-up runs in its own process and `enable/1` answers within its
   `:wait_ms`, under `gate_timeout`, so the kill that bounds a gate never

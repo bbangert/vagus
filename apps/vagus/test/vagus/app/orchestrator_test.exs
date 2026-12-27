@@ -1006,6 +1006,144 @@ defmodule Vagus.App.OrchestratorTest do
       assert log =~ "Boot: gate dist failed ({:dist, :tries_exhausted}); boot halted"
     end
 
+    test "dist without an address is waited out past its tries, then the boot goes on" do
+      test_pid = self()
+      counter = :counters.new(1, [])
+      waits = 7
+
+      dist = fn ->
+        :counters.add(counter, 1, 1)
+        send(test_pid, {:gate, :dist})
+        if :counters.get(counter, 1) <= waits, do: {:error, :no_address}, else: :ok
+      end
+
+      log =
+        capture_log([level: :warning], fn ->
+          start_orchestrator([app("a", "application")], %{
+            agent?: fn -> true end,
+            gates: dist_gates(test_pid, dist)
+          })
+
+          messages = collect_until(:complete)
+          assert Enum.count(messages, &(&1 == {:gate, :dist})) == waits + 1
+          assert {:gate, :api} in messages
+          assert {:boot_start, "a"} in messages
+        end)
+
+      assert log =~ "Boot: gate dist waiting for a LAN address"
+      # The first wait is info; of the rest, waits 3 and 6 start a round.
+      assert length(String.split(log, "waiting for a LAN address")) - 1 == 2
+      refute log =~ "boot halted"
+    end
+
+    test "dist that gets its address still halts after a full set of tries while starting" do
+      test_pid = self()
+      counter = :counters.new(2, [])
+
+      dist = fn ->
+        send(test_pid, {:gate, :dist})
+
+        if :counters.get(counter, 1) < 3 do
+          :counters.add(counter, 1, 1)
+          {:error, :no_address}
+        else
+          :counters.add(counter, 2, 1)
+          {:error, :starting}
+        end
+      end
+
+      log =
+        capture_log([level: :warning], fn ->
+          name =
+            start_orchestrator([app("a", "application")], %{
+              agent?: fn -> true end,
+              gates: dist_gates(test_pid, dist)
+            })
+
+          assert %{phase: :up, task: nil} = await_boot(name)
+        end)
+
+      messages = drain()
+      assert :counters.get(counter, 2) == 3
+      refute {:gate, :api} in messages
+      refute :complete in messages
+      assert log =~ "Boot: gate dist failed ({:dist, :tries_exhausted}); boot halted"
+    end
+
+    test "dist without an address for fewer than its tries still gets all its tries once starting" do
+      test_pid = self()
+      counter = :counters.new(2, [])
+
+      dist = fn ->
+        send(test_pid, {:gate, :dist})
+
+        if :counters.get(counter, 1) < 2 do
+          :counters.add(counter, 1, 1)
+          {:error, :no_address}
+        else
+          :counters.add(counter, 2, 1)
+          {:error, :starting}
+        end
+      end
+
+      log =
+        capture_log([level: :warning], fn ->
+          name =
+            start_orchestrator([app("a", "application")], %{
+              agent?: fn -> true end,
+              gates: dist_gates(test_pid, dist)
+            })
+
+          assert %{phase: :up, task: nil} = await_boot(name)
+        end)
+
+      messages = drain()
+      assert :counters.get(counter, 2) == 3
+      refute {:gate, :api} in messages
+      refute {:boot_start, "a"} in messages
+      refute :complete in messages
+      assert log =~ "Boot: gate dist failed ({:dist, :tries_exhausted}); boot halted"
+    end
+
+    test "a shutdown during the no-address wait ends the boot" do
+      test_pid = self()
+      dist = fn -> send(test_pid, {:gate, :dist}) && {:error, :no_address} end
+
+      name =
+        start_orchestrator([app("a", "application")], %{
+          agent?: fn -> true end,
+          gates: dist_gates(test_pid, dist)
+        })
+
+      for _ <- 1..4, do: assert_receive({:gate, :dist}, 5_000)
+      %{task: %Task{pid: boot}} = :sys.get_state(name)
+      boot_ref = Process.monitor(boot)
+
+      shutdown = Task.async(fn -> Orchestrator.shutdown(name) end)
+      assert {{_, _}, :ok} = Task.await(shutdown, 5_000)
+      assert_receive {:DOWN, ^boot_ref, :process, ^boot, _reason}, 5_000
+
+      messages = drain()
+      refute {:gate, :api} in messages
+      refute :complete in messages
+    end
+
+    test "a gate that is not required is carried past while it has no address" do
+      test_pid = self()
+
+      network = fn -> send(test_pid, {:gate, :network}) && {:error, :no_address} end
+
+      gates =
+        Map.new([:tree, :patches, :engine, :dist, :api], &{&1, gate(test_pid, &1)})
+        |> Map.put(:network, network)
+
+      start_orchestrator([app("a", "application")], %{gates: gates})
+      messages = collect_until(:complete)
+
+      assert Enum.count(messages, &(&1 == {:gate, :network})) == 3
+      assert {:boot_start, "a"} in messages
+    end
+
     test "the container default app is installed only once dist and api are behind" do
       test_pid = self()
       install = fn slug -> send(test_pid, {:install, slug}) && :installed end
