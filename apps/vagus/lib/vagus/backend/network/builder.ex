@@ -149,10 +149,10 @@ defmodule Vagus.Backend.Network.Builder do
   def build_wifi(ifname, props) do
     if String.starts_with?(ifname, "wlan") do
       case get_in(props, [:config, :vintage_net_wifi, :networks]) do
-        [%{ssid: ssid} | _rest] ->
+        [%{ssid: ssid} = network | _rest] ->
           %{
             mode: "infrastructure",
-            auth: "wpa-psk",
+            auth: wifi_auth(network),
             ssid: ssid,
             signal: Map.get(props, :wifi_signal)
           }
@@ -162,6 +162,9 @@ defmodule Vagus.Backend.Network.Builder do
       end
     end
   end
+
+  defp wifi_auth(%{key_mgmt: :none}), do: "open"
+  defp wifi_auth(_network), do: "wpa-psk"
 
   defp addresses_for_family(props, family) do
     props
