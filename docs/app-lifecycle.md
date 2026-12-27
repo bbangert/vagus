@@ -340,8 +340,10 @@ flight:
    `:started`. A container one is installed after the last gate (step 3),
    since its install pulls an image, by a unit that is spawned and never
    awaited and that starts the app once installed; a failure is logged and
-   the next boot tries again. It is recorded with `boot: "auto"` and
-   `watchdog: true`, which a boot that finds it installed puts back;
+   retried in this boot with a doubling backoff until it installs or a
+   shutdown begins (a native one's is tried again next boot). It is
+   recorded with `boot: "auto"` and `watchdog: true`, which a boot that
+   finds it installed puts back;
 2. gate `tree` (the rest of the application is up), then the `native`
    stage: native apps need no engine, so an offline boot still brings the
    broker up;

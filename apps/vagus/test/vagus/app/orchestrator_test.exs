@@ -122,6 +122,14 @@ defmodule Vagus.App.OrchestratorTest do
     end
   end
 
+  defp flush_messages do
+    receive do
+      _message -> flush_messages()
+    after
+      0 -> :ok
+    end
+  end
+
   defp await_phase(name, phase, tries \\ 1_000) do
     case :sys.get_state(name) do
       %{phase: ^phase} = state -> state
@@ -1303,7 +1311,81 @@ defmodule Vagus.App.OrchestratorTest do
       refute log =~ "default app"
     end
 
-    test "that fails to install is logged, for the next boot to retry" do
+    test "that fails to install is retried until it installs, then started" do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      install = fn _slug ->
+        if Agent.get_and_update(calls, &{&1, &1 + 1}) < 2,
+          do: {:error, :pull_failed},
+          else: :installed
+      end
+
+      log =
+        capture_log(fn ->
+          start_orchestrator([], %{install_default: install},
+            default_apps: ["agent_orchestrator"],
+            install_retry_min: 1,
+            install_retry_max: 5
+          )
+
+          assert_receive {:start, "agent_orchestrator"}, 5_000
+        end)
+
+      assert log =~ "not installed: {:error, :pull_failed}; retrying in"
+      assert Agent.get(calls, & &1) == 3
+    end
+
+    test "backs off, doubling up to the cap" do
+      test_pid = self()
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      install = fn _slug ->
+        n = Agent.get_and_update(calls, &{&1 + 1, &1 + 1})
+        send(test_pid, {:installing, n})
+        {:error, :pull_failed}
+      end
+
+      log =
+        capture_log(fn ->
+          start_orchestrator([], %{install_default: install},
+            default_apps: ["agent_orchestrator"],
+            install_retry_min: 10,
+            install_retry_max: 40
+          )
+
+          assert_receive {:installing, 5}, 5_000
+        end)
+
+      delays = for [_, ms] <- Regex.scan(~r/retrying in (\d+) ms/, log), do: ms
+      assert Enum.take(delays, 4) == ["10", "20", "40", "40"]
+      refute log =~ "retrying in 80 ms"
+    end
+
+    test "that raises on install is retried too" do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      install = fn _slug ->
+        if Agent.get_and_update(calls, &{&1, &1 + 1}) == 0,
+          do: raise("boom"),
+          else: :installed
+      end
+
+      log =
+        capture_log(fn ->
+          start_orchestrator([], %{install_default: install},
+            default_apps: ["agent_orchestrator"],
+            install_retry_min: 1,
+            install_retry_max: 5
+          )
+
+          assert_receive {:start, "agent_orchestrator"}, 5_000
+        end)
+
+      assert log =~ "boom"
+      assert log =~ "retrying in"
+    end
+
+    test "is not retried once a shutdown begins" do
       test_pid = self()
 
       install = fn _slug ->
@@ -1313,22 +1395,99 @@ defmodule Vagus.App.OrchestratorTest do
 
       log =
         capture_log(fn ->
-          start_orchestrator([], %{install_default: install},
-            default_apps: ["agent_orchestrator"]
-          )
+          name =
+            start_orchestrator([], %{install_default: install},
+              default_apps: ["agent_orchestrator"],
+              install_retry_min: 60_000,
+              install_retry_max: 60_000
+            )
 
           assert_receive {:installing, unit}, 5_000
-          # The unit logs after the install answers, then ends.
           ref = Process.monitor(unit)
           assert_receive {:DOWN, ^ref, :process, ^unit, _reason}, 5_000
           assert :complete in collect_until(:complete)
+          # Orders the first failure's cast before the shutdown.
+          :sys.get_state(name)
+          Orchestrator.shutdown(name)
+
+          # Injected rather than awaited: the phase, not timing, is under test.
+          %{epoch: epoch} = :sys.get_state(name)
+          send(name, {:retry_default, epoch, "agent_orchestrator", 2})
+          GenServer.cast(name, {:default_failed, epoch, "agent_orchestrator", 2, :pull_failed})
+          :sys.get_state(name)
+
+          refute_receive {:installing, _unit}, 100
         end)
 
-      assert log =~
-               "Boot: default app agent_orchestrator not installed: {:error, :pull_failed}; " <>
-                 "the next boot retries"
+      assert length(String.split(log, "retrying in")) - 1 == 1
+    end
 
-      refute_received {:start, "agent_orchestrator"}
+    test "a retry left over from an earlier boot is dropped" do
+      test_pid = self()
+      install = fn slug -> send(test_pid, {:install, slug}) && :present end
+
+      name =
+        start_orchestrator([], %{install_default: install},
+          default_apps: ["agent_orchestrator"],
+          install_retry_min: 1
+        )
+
+      # The install unit runs beside the boot, so :complete does not order it.
+      assert_receive {:install, "agent_orchestrator"}, 5_000
+      assert :complete in collect_until(:complete)
+      flush_messages()
+
+      log =
+        capture_log(fn ->
+          send(name, {:retry_default, make_ref(), "agent_orchestrator", 2})
+          GenServer.cast(name, {:default_failed, make_ref(), "agent_orchestrator", 1, :x})
+          :sys.get_state(name)
+          refute_receive {:install, _slug}, 100
+        end)
+
+      refute log =~ "retrying in"
+    end
+
+    test "after a shutdown and resume, only the new boot's chain runs" do
+      test_pid = self()
+
+      install = fn _slug ->
+        send(test_pid, {:installing, self()})
+        {:error, :pull_failed}
+      end
+
+      log =
+        capture_log(fn ->
+          name =
+            start_orchestrator([], %{install_default: install},
+              default_apps: ["agent_orchestrator"],
+              install_retry_min: 60_000,
+              install_retry_max: 60_000
+            )
+
+          assert_receive {:installing, unit}, 5_000
+          ref = Process.monitor(unit)
+          assert_receive {:DOWN, ^ref, :process, ^unit, _reason}, 5_000
+          assert :complete in collect_until(:complete)
+          %{epoch: old} = :sys.get_state(name)
+
+          Orchestrator.shutdown(name)
+          Orchestrator.resume(name)
+
+          assert_receive {:installing, unit}, 5_000
+          ref = Process.monitor(unit)
+          assert_receive {:DOWN, ^ref, :process, ^unit, _reason}, 5_000
+          assert %{epoch: new} = :sys.get_state(name)
+          assert new != old
+
+          send(name, {:retry_default, old, "agent_orchestrator", 2})
+          GenServer.cast(name, {:default_failed, old, "agent_orchestrator", 2, :stale})
+          :sys.get_state(name)
+
+          refute_receive {:installing, _unit}, 100
+        end)
+
+      refute log =~ ":stale"
     end
   end
 
