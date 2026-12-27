@@ -67,7 +67,14 @@ defmodule Vagus.Backend.Network.WireConfigTest do
       }
 
       assert {:ok, %{ipv4: %{method: :dhcp}, wifi: wifi}} = WireConfig.translate(body)
-      assert wifi == %{ssid: "MyNet", psk: "secret123", key_mgmt: :wpa_psk}
+
+      assert wifi == %{
+               ssid: "MyNet",
+               psk: "secret123",
+               sae_password: "secret123",
+               key_mgmt: [:wpa_psk, :wpa_psk_sha256, :sae],
+               ieee80211w: 1
+             }
     end
   end
 

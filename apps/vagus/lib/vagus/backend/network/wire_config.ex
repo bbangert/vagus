@@ -318,7 +318,17 @@ defmodule Vagus.Backend.Network.WireConfig do
   end
 
   defp wifi_auth_fragment("wpa-psk", ssid, psk) when is_binary(psk) and byte_size(psk) > 0 do
-    {:ok, %{ssid: ssid, psk: psk, key_mgmt: :wpa_psk}}
+    # HA only offers "wpa-psk", so one network must also match WPA3-only APs
+    # (NetworkManager does the same). `psk` is hashed to a PMK by
+    # vintage_net_wifi, which SAE can't use, hence the plaintext sae_password.
+    {:ok,
+     %{
+       ssid: ssid,
+       psk: psk,
+       sae_password: psk,
+       key_mgmt: [:wpa_psk, :wpa_psk_sha256, :sae],
+       ieee80211w: 1
+     }}
   end
 
   defp wifi_auth_fragment("wpa-psk", _ssid, _psk) do

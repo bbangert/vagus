@@ -42,6 +42,13 @@ defmodule Vagus.Backend.Network.BuilderTest do
     wifi_signal: -55
   }
 
+  defp put_wifi_network(network) do
+    %{
+      @wlan0_connected
+      | config: %{ipv4: %{method: :dhcp}, vintage_net_wifi: %{networks: [network]}}
+    }
+  end
+
   describe "build_interface/3 — ethernet, connected + primary" do
     test "produces a NetworkInterface-conformant attrs map" do
       attrs = Builder.build_interface("eth0", @eth0_connected, :internet)
@@ -112,6 +119,25 @@ defmodule Vagus.Backend.Network.BuilderTest do
                ssid: "MyWifi",
                signal: -55
              }
+    end
+
+    test "auth is open for a :none key_mgmt network" do
+      props = put_wifi_network(%{ssid: "Cafe", key_mgmt: :none})
+
+      assert Builder.build_interface("wlan0", props, :lan).wifi.auth == "open"
+    end
+
+    test "auth is wpa-psk for the normalized combined WPA2/WPA3 network" do
+      props =
+        put_wifi_network(%{
+          ssid: "MyWifi",
+          psk: "hashed",
+          sae_password: "secret",
+          key_mgmt: :wpa_psk,
+          allowed_key_mgmt: [:wpa_psk, :wpa_psk_sha256, :sae]
+        })
+
+      assert Builder.build_interface("wlan0", props, :lan).wifi.auth == "wpa-psk"
     end
 
     test "wifi is nil for a wlan interface with no configured network" do
