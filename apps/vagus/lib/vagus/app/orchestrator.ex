@@ -16,7 +16,10 @@ defmodule Vagus.App.Orchestrator do
        and on that fresh install recorded as wanted started; a container one
        is installed once the gates are behind, since its install pulls an
        image, in a unit that is spawned and never awaited, which starts it
-       once installed. One that fails is logged and tried again next boot.
+       once installed. A native one that fails is logged and tried again next
+       boot; a container one is retried in this boot, with a doubling backoff
+       (`install_retry_min` up to `install_retry_max`), until it installs or a
+       shutdown begins.
        Any installed admin panel is then brought to the firmware's version,
        whether or not it is a default app;
     2. the `tree` gate, then native apps get their boot rule: they need no
@@ -146,6 +149,8 @@ defmodule Vagus.App.Orchestrator do
     app_stop_timeout: 35_000,
     halt_floor: 2_000,
     stop_margin: 5_000,
+    install_retry_min: 5_000,
+    install_retry_max: 300_000,
     units: %{}
   ]
 
@@ -218,6 +223,7 @@ defmodule Vagus.App.Orchestrator do
       resume: false,
       deadline: :infinity,
       complete: false,
+      epoch: nil,
       cfg: cfg
     }
 
@@ -270,6 +276,23 @@ defmodule Vagus.App.Orchestrator do
     {:noreply, state}
   end
 
+  # Another epoch or phase is a boot that is over: a shutdown ends the
+  # retries, and the boot after a resume starts its own chain.
+  def handle_cast(
+        {:default_failed, epoch, slug, attempt, error},
+        %{epoch: epoch, phase: phase, cfg: cfg} = state
+      )
+      when phase in [:booting, :up] do
+    delay = backoff(cfg.install_retry_min, cfg.install_retry_max, attempt)
+
+    Logger.warning(
+      "Boot: default app #{slug} not installed: #{inspect(error)}; retrying in #{delay} ms"
+    )
+
+    Process.send_after(self(), {:retry_default, epoch, slug, attempt + 1}, delay)
+    {:noreply, state}
+  end
+
   def handle_cast(_ignored, state), do: {:noreply, state}
 
   @impl GenServer
@@ -291,7 +314,25 @@ defmodule Vagus.App.Orchestrator do
     end
   end
 
+  def handle_info(
+        {:retry_default, epoch, slug, attempt},
+        %{epoch: epoch, phase: phase, cfg: cfg} = state
+      )
+      when phase in [:booting, :up] do
+    unit_cfg = %{units: cfg.units, owner: self(), epoch: epoch}
+
+    Task.Supervisor.start_child(Vagus.TaskSupervisor, fn ->
+      install_and_start(slug, attempt, unit_cfg)
+    end)
+
+    {:noreply, state}
+  end
+
   def handle_info(_exit_or_late_reply, state), do: {:noreply, state}
+
+  # Attempts are unbounded; the clamp keeps the shifted intermediate small.
+  defp backoff(min_ms, max_ms, attempt),
+    do: min(min_ms * Bitwise.bsl(1, min(attempt - 1, 32)), max_ms)
 
   defp finish(_result, %{phase: :cancelling} = state), do: {:noreply, begin_stop(state)}
 
@@ -313,8 +354,11 @@ defmodule Vagus.App.Orchestrator do
 
   defp boot(%{cfg: %{boot: false}} = state), do: %{state | phase: :up}
 
-  defp boot(state),
-    do: %{state | phase: :booting, task: Task.async(fn -> run_boot(state.cfg) end)}
+  defp boot(state) do
+    epoch = make_ref()
+    cfg = Map.merge(state.cfg, %{owner: self(), epoch: epoch})
+    %{state | phase: :booting, epoch: epoch, task: Task.async(fn -> run_boot(cfg) end)}
+  end
 
   # Runs outside this process, so a crash here does not cut the stop short.
   defp begin_stop(%{cfg: cfg, deadline: deadline} = state) do
@@ -423,11 +467,12 @@ defmodule Vagus.App.Orchestrator do
     end
   end
 
-  # The stages have run or are running without it, so it starts itself.
-  defp install_and_start(slug, units) do
-    case units.install_default.(slug) do
+  # The stages have run or are running without it, so it starts itself. A
+  # failure is the owner's to retry: it knows whether the boot is still current.
+  defp install_and_start(slug, attempt, cfg) do
+    case install_result(slug, cfg.units) do
       :installed ->
-        case units.start.(slug) do
+        case cfg.units.start.(slug) do
           {:ok, _started} ->
             Logger.info("Boot: default app #{slug} installed and started")
 
@@ -441,10 +486,16 @@ defmodule Vagus.App.Orchestrator do
         :ok
 
       error ->
-        Logger.warning(
-          "Boot: default app #{slug} not installed: #{inspect(error)}; the next boot retries"
-        )
+        GenServer.cast(cfg.owner, {:default_failed, cfg.epoch, slug, attempt, error})
     end
+  end
+
+  defp install_result(slug, units) do
+    units.install_default.(slug)
+  rescue
+    exception -> {:error, exception}
+  catch
+    kind, reason -> {:error, {kind, reason}}
   end
 
   # `running` is the engine's one listing of app containers, taken once the
@@ -483,7 +534,7 @@ defmodule Vagus.App.Orchestrator do
   # stop; its start is refused once the shutdown is in flight.
   defp step({:install, :container}, running, cfg) do
     Enum.each(cfg.container_defaults, fn slug ->
-      spawn_unit(fn -> install_and_start(slug, cfg.units) end)
+      spawn_unit(fn -> install_and_start(slug, 1, cfg) end)
     end)
 
     running
