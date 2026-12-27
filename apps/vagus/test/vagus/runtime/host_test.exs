@@ -1096,6 +1096,7 @@ defmodule Vagus.Runtime.HostTest do
       assert state.migration == nil
       assert state.migration_timer == nil
       assert Host.migration(ctx.name) == nil
+      assert Host.pull_gate(ctx.name)[:legacy_root] == ctx.legacy
       refute File.exists?(ctx.legacy)
       assert File.exists?(Path.join(ctx.root, "root/vagus/engine-migrated"))
     end

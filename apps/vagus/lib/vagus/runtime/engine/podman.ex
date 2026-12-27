@@ -21,7 +21,8 @@ defmodule Vagus.Runtime.Engine.Podman do
   Core's image waits for the pull permit ahead of the others, so a board
   re-pulling everything (`Vagus.Runtime.Migration`) gets Core back first.
   While that migration is pending, a pull whose image does not fit beside
-  balena's store is `{:error, {:failed, :pull, :no_space}}`, without podman.
+  balena's store is `{:error, {:failed, :pull, :no_space}}`, without podman;
+  afterwards the same happens while less than 1 GiB is free.
 
   Idempotence comes from flags (`--ignore`, `rm -f -t 0`) rather than
   from parsing, except where podman has none.
@@ -153,11 +154,12 @@ defmodule Vagus.Runtime.Engine.Podman do
   defp room_for(image, host) do
     Host.clear_spool(host)
 
-    with migration when is_list(migration) <- Host.migration(host),
-         {:short, need, free} <- Vagus.Runtime.Migration.pull_space(image, migration) do
+    with gate when is_list(gate) <- Host.pull_gate(host),
+         {:short, need, free} <- Vagus.Runtime.Migration.pull_space(image, gate) do
       Logger.warning(
-        "Vagus.Runtime.Engine.Podman: #{image} needs #{div(need, 1_048_576)} MiB, " <>
-          "#{div(free, 1_048_576)} MiB free beside balena-engine's store; not pulled"
+        "Vagus.Runtime.Engine.Podman: #{image} not pulled: " <>
+          "#{div(free, 1_048_576)} MiB free on the container store's filesystem, " <>
+          "#{div(need, 1_048_576)} MiB required"
       )
 
       {:error, :no_space}

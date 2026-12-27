@@ -34,9 +34,8 @@ defmodule Vagus.Runtime.Host do
   was told the board lacks space. A condition the migration still waits on
   is logged when it changes, and hourly while it does not.
 
-  Each pull checks its own image's room against the migration
-  (`Migration.pull_space/2`, inside the pull permit) through the options
-  this Host publishes (`migration/1`).
+  Each pull checks its room (`Migration.pull_space/2`, inside the pull
+  permit) through the options this Host publishes (`pull_gate/1`).
 
   ## Permits
 
@@ -188,6 +187,14 @@ defmodule Vagus.Runtime.Host do
   """
   @spec migration(atom() | nil) :: keyword() | nil
   def migration(host \\ nil), do: shared(host)[:migration]
+
+  @doc """
+  The options `Migration.pull_space/2` checks a pull's room with. Unlike
+  `migration/1` they outlive the migration: the free-space floor applies to
+  every pull. `nil` before the first preparation.
+  """
+  @spec pull_gate(atom() | nil) :: keyword() | nil
+  def pull_gate(host \\ nil), do: shared(host)[:pull_gate]
 
   @spec profile(atom() | nil) :: profile() | nil
   def profile(host \\ nil), do: shared(host)[:profile]
@@ -452,6 +459,7 @@ defmodule Vagus.Runtime.Host do
       holders: %{},
       out_dir: nil,
       migration: nil,
+      pull_gate: nil,
       migration_task: nil,
       migration_timer: nil,
       check_failures: 0,
@@ -662,7 +670,8 @@ defmodule Vagus.Runtime.Host do
       out_dir: state.out_dir,
       log_max_bytes: state.profile && @log_max_bytes[state.profile],
       log_tmpfs_bytes: state.profile && @log_tmpfs_bytes[state.profile],
-      migration: state.migration
+      migration: state.migration,
+      pull_gate: state.pull_gate
     }
 
     if shared != state.published, do: :persistent_term.put({__MODULE__, state.name}, shared)
@@ -716,7 +725,7 @@ defmodule Vagus.Runtime.Host do
     # knew is gone: the first check raises or dismisses it either way. A
     # dismissal of a notification Home Assistant does not have changes
     # nothing. Not pending, that check is a dismissal and the end of it.
-    %{state | migration: opts, notice: :unknown}
+    %{state | migration: opts, pull_gate: opts, notice: :unknown}
   end
 
   defp migration_opts(state) do

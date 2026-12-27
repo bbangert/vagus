@@ -448,6 +448,55 @@ defmodule Vagus.Runtime.Engine.PodmanContractTest do
   alias Vagus.Test.FakePodman
   alias Vagus.Test.PodmanRecorded
 
+  defp df_kib(available) do
+    fn _ ->
+      {"Filesystem 1K-blocks Used Available Use% Mounted on\n" <>
+         "/dev/root 9999999 1 #{available} 1% /\n", 0}
+    end
+  end
+
+  # Waits until the Host has dropped `migration`: `pull_gate` standing alone
+  # is what a pull must rely on, and until then a pull reading `migration`
+  # would pass the same assertions.
+  defp migrated_host(df) do
+    root = Path.join(System.tmp_dir!(), "podman-migrated-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    File.write!(Path.join(root, "mountinfo"), "")
+    File.write!(Path.join(root, "engine-migrated"), "")
+    on_exit(fn -> File.rm_rf(root) end)
+
+    fake = FakePodman.start([{"image exists *", [{1, ""}]}, {"pull *", [{0, "5b0e\n"}]}])
+
+    host =
+      FakePodman.start_host(fake.bin,
+        migration: [
+          legacy_root: Path.join(root, "balena-engine"),
+          marker: Path.join(root, "engine-migrated"),
+          config_dir: Path.join(root, "core/config"),
+          mountinfo: Path.join(root, "mountinfo"),
+          validated?: fn -> false end,
+          wanted_images: fn -> {:ok, ["ghcr.io/vagus/app:1"]} end,
+          core_image: fn -> nil end,
+          image_present?: fn _ -> false end,
+          notify: fn _ -> :ok end,
+          df: df
+        ]
+      )
+
+    done? =
+      Enum.any?(1..1_000, fn _ -> Host.migration(host) == nil or (Process.sleep(10) && false) end)
+
+    done? || flunk("Host #{host} still migrating after 10 s")
+    assert is_list(Host.pull_gate(host))
+    {fake, host}
+  end
+
+  defp ensure_app_image(fake, host) do
+    spec = %Vagus.Addon.Backend.Spec{name: "addon_local_app", image: "ghcr.io/vagus/app:1"}
+    opts = [engine: Engine.Podman, host: host, podman_bin: fake.bin]
+    Vagus.Addon.Backend.Container.ensure_image(spec, opts)
+  end
+
   defp engine(ctx, rules) do
     opts = Leg.start(ctx, rules, [])
     {opts[:fake_podman], opts}
@@ -1250,6 +1299,27 @@ defmodule Vagus.Runtime.Engine.PodmanContractTest do
                {:error, {:pull, {:failed, :pull, :no_space}}}
 
       refute Enum.any?(FakePodman.verbs(fake), &match?(["pull" | _], &1))
+    end
+
+    test "an app's ensure-image pull is refused below the free floor once migrated, without podman" do
+      {fake, host} = migrated_host(df_kib(10))
+
+      assert ensure_app_image(fake, host) == {:error, {:pull, {:failed, :pull, :no_space}}}
+      refute Enum.any?(FakePodman.verbs(fake), &match?(["pull" | _], &1))
+    end
+
+    test "an app's ensure-image pull is pulled once migrated with room to spare" do
+      {fake, host} = migrated_host(df_kib(5_000_000))
+
+      assert ensure_app_image(fake, host) == :ok
+      assert Enum.any?(FakePodman.verbs(fake), &match?(["pull" | _], &1))
+    end
+
+    test "an app's ensure-image pull goes ahead once migrated when df cannot be read" do
+      {fake, host} = migrated_host(fn _ -> {"", 1} end)
+
+      assert ensure_app_image(fake, host) == :ok
+      assert Enum.any?(FakePodman.verbs(fake), &match?(["pull" | _], &1))
     end
 
     test "a stale spool an earlier pull left is cleared before the room check" do

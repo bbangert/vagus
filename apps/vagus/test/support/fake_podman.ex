@@ -142,6 +142,7 @@ defmodule Vagus.Test.FakePodman do
       end)
 
     {await?, opts} = Keyword.pop(opts, :await, true)
+    {migration, opts} = Keyword.pop(opts, :migration, [])
     ExUnit.Callbacks.on_exit(fn -> File.rm_rf(root) end)
     name = :"podman_host_#{System.unique_integer([:positive])}"
 
@@ -164,12 +165,15 @@ defmodule Vagus.Test.FakePodman do
           run: fn _bin, _args -> {"", 0} end,
           shutting_down?: fn -> false end,
           prep_retry_ms: 60_000,
-          migration: [
-            legacy_root: Path.join(root, "balena-engine"),
-            marker: Path.join(root, "engine-migrated"),
-            config_dir: Path.join(root, "core/config"),
-            notify: fn _ -> :ok end
-          ]
+          migration:
+            [
+              legacy_root: Path.join(root, "balena-engine"),
+              marker: Path.join(root, "engine-migrated"),
+              config_dir: Path.join(root, "core/config"),
+              notify: fn _ -> :ok end,
+              df: &roomy_df/1
+            ]
+            |> Keyword.merge(migration)
         ],
         opts
       )
@@ -179,6 +183,13 @@ defmodule Vagus.Test.FakePodman do
     ExUnit.Callbacks.start_supervised!({Vagus.Runtime.Host, host_opts})
     if await?, do: await_answer(name)
     name
+  end
+
+  # The free-space floor reads the graphroot's real filesystem otherwise,
+  # and a nearly full dev machine would fail every pull test.
+  defp roomy_df(_path) do
+    {"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/root 99999999 1 99999999 1% /\n",
+     0}
   end
 
   defp empty_mountinfo(root) do

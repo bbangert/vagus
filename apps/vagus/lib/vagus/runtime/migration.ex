@@ -3,7 +3,7 @@ defmodule Vagus.Runtime.Migration do
   Moves a board from balena-engine to podman over its first podman boots.
   No process of its own: `Vagus.Runtime.Host` runs `prepare/1` in its
   preparation and `check/2` from its own timer while `pending?/1`, and each
-  podman pull asks `pull_space/2` first.
+  podman pull asks `pull_space/2` first, during the migration and after it.
 
   The order keeps an A/B rollback possible until the podman slot is
   validated: Core runs on its config inside balena's volume tree and
@@ -59,6 +59,10 @@ defmodule Vagus.Runtime.Migration do
   # For an image balena's store does not hold: a little above the largest
   # app image measured on a board, a little below Core's (about 1.9 GB).
   @unknown_image_bytes 1024 * 1_048_576
+
+  # The Supervisor's own free-space reserve for installs and updates: a pull
+  # that starts below it would take the room Core and the apps write to.
+  @free_floor 1024 * 1_048_576
 
   @notification_id "vagus_engine_migration_space"
 
@@ -166,8 +170,10 @@ defmodule Vagus.Runtime.Migration do
   end
 
   @doc """
-  Whether one image fits, by the same estimate as `space/1`: the room one
-  pull needs while a migration is pending. `:ok` once none is.
+  Whether one image may be pulled. While a migration is pending: whether it
+  fits, by the same estimate as `space/1`. Otherwise the image's size is not
+  estimated and only a fixed free-space floor on the graphroot filesystem
+  is kept.
 
   Until Core's image is back, any other image must leave room for it too:
   an app pulled first could otherwise take the room Core needs, and before
@@ -175,7 +181,13 @@ defmodule Vagus.Runtime.Migration do
   """
   @spec pull_space(String.t(), keyword()) :: space() | {:error, term()}
   def pull_space(image, opts) do
-    if pending?(opts), do: fits([image | reserved_for_core(image, opts)], opts), else: :ok
+    if pending?(opts) do
+      fits([image | reserved_for_core(image, opts)], opts)
+    else
+      with {:ok, free} <- free_bytes(opts) do
+        if free >= @free_floor, do: :ok, else: {:short, @free_floor, free}
+      end
+    end
   end
 
   defp reserved_for_core(image, opts) do
