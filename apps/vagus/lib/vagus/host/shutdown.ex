@@ -245,6 +245,8 @@ defmodule Vagus.Host.Shutdown do
   defp arm_backstop(kind, opts) do
     ms = Keyword.get(opts, :halt_backstop_ms, @halt_backstop_ms)
     halt = Keyword.get(opts, :halt, &halt/0)
+    diagnostics = Keyword.get(opts, :diagnostics, &log_diagnostics/2)
+    diagnostics_ms = Keyword.get(opts, :diagnostics_ms, @diagnostics_ms)
     ref = make_ref()
 
     pid =
@@ -260,8 +262,11 @@ defmodule Vagus.Host.Shutdown do
             :ok
         after
           ms ->
-            diagnose(kind, ms)
-            halt.()
+            try do
+              diagnose(kind, ms, diagnostics, diagnostics_ms)
+            after
+              halt.()
+            end
         end
       end)
 
@@ -280,14 +285,16 @@ defmodule Vagus.Host.Shutdown do
   defp disarm({pid, ref}), do: send(pid, {:disarm, ref})
 
   # :init.get_status/0 calls init with no timeout and init may not answer
-  # mid-stop, so the halt must not depend on the diagnostics finishing.
-  defp diagnose(kind, ms) do
-    {pid, mref} = spawn_monitor(fn -> log_diagnostics(kind, ms) end)
+  # mid-stop, so the halt must not depend on the diagnostics finishing. The
+  # spawn itself can fail (:system_limit on a full process table), hence the
+  # caller halts in an `after`.
+  defp diagnose(kind, ms, diagnostics, diagnostics_ms) do
+    {pid, mref} = spawn_monitor(fn -> diagnostics.(kind, ms) end)
 
     receive do
       {:DOWN, ^mref, :process, ^pid, _} -> :ok
     after
-      @diagnostics_ms -> :ok
+      diagnostics_ms -> :ok
     end
   end
 

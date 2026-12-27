@@ -230,6 +230,27 @@ defmodule Vagus.Host.ShutdownTest do
       assert log =~ "still alive"
     end
 
+    test "a diagnostics call that never returns does not hold the halt", ctx do
+      test_pid = ctx.test_pid
+
+      hang = fn _kind, _ms ->
+        send(test_pid, {:diagnosing, self()})
+
+        receive do
+        end
+      end
+
+      opts = [diagnostics: hang, diagnostics_ms: 20] ++ ctx.base
+      {caller, ref} = spawn_blocked(opts, test_pid)
+
+      assert_receive {:diagnosing, diag_pid}, 1_000
+      on_exit(fn -> Process.exit(diag_pid, :kill) end)
+      assert_receive {:halted, _}, 1_000
+
+      Process.exit(diag_pid, :kill)
+      kill_and_wait(caller, ref)
+    end
+
     test "the backstop survives the caller being killed mid-handoff", ctx do
       {caller, ref} = spawn_blocked([halt_backstop_ms: 300] ++ ctx.base, ctx.test_pid)
       kill_and_wait(caller, ref)
