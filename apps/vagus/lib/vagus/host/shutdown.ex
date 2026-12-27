@@ -260,11 +260,7 @@ defmodule Vagus.Host.Shutdown do
             :ok
         after
           ms ->
-            try do
-              diagnose(kind, ms, diagnostics, diagnostics_ms)
-            after
-              halt.()
-            end
+            if diagnose(ref, kind, ms, diagnostics, diagnostics_ms) != :disarmed, do: halt.()
         end
       end)
 
@@ -290,17 +286,31 @@ defmodule Vagus.Host.Shutdown do
   defp disarm({pid, ref}), do: send(pid, {:disarm, ref})
 
   # :init.get_status/0 calls init with no timeout and init may not answer
-  # mid-stop, so the halt must not depend on the diagnostics finishing. The
-  # spawn itself can fail (:system_limit on a full process table), hence the
-  # caller halts in an `after`.
-  defp diagnose(kind, ms, diagnostics, diagnostics_ms) do
+  # mid-stop, so the halt must not depend on the diagnostics finishing. A
+  # disarm still counts here: the runtime call returned or raised, so the
+  # device is not going down. The spawn can fail (:system_limit on a full
+  # process table), which must not prevent the halt.
+  defp diagnose(ref, kind, ms, diagnostics, diagnostics_ms) do
     {pid, mref} = spawn_monitor(fn -> diagnostics.(kind, ms) end)
 
     receive do
-      {:DOWN, ^mref, :process, ^pid, _} -> :ok
+      {:DOWN, ^mref, :process, ^pid, _} ->
+        :halt
+
+      {:disarm, ^ref} ->
+        Process.exit(pid, :kill)
+        :disarmed
     after
-      diagnostics_ms -> :ok
+      diagnostics_ms -> :halt
     end
+  catch
+    kind_caught, reason ->
+      Logger.error(
+        "Vagus.Host.Shutdown: diagnostics failed to start (caught #{kind_caught}: " <>
+          "#{inspect(reason)}), halting without them"
+      )
+
+      :halt
   end
 
   # Two log calls so the first survives if the second blocks.

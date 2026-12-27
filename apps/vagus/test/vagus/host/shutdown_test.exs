@@ -251,6 +251,40 @@ defmodule Vagus.Host.ShutdownTest do
       kill_and_wait(caller, ref)
     end
 
+    test "a disarm during the diagnostics is honored", ctx do
+      test_pid = ctx.test_pid
+
+      linger = fn _kind, _ms ->
+        send(test_pid, {:diagnosing, self()})
+
+        receive do
+        end
+      end
+
+      failing = fn ->
+        send(test_pid, {:runtime_entered, self()})
+
+        receive do
+          :fail -> raise "runtime exploded"
+        end
+      end
+
+      opts = [runtime_reboot: failing, diagnostics: linger, diagnostics_ms: 5_000] ++ ctx.base
+      caller = spawn(fn -> Shutdown.reboot(opts) end)
+      caller_ref = Process.monitor(caller)
+      on_exit(fn -> Process.exit(caller, :kill) end)
+
+      assert_receive {:runtime_entered, ^caller}, 1_000
+      assert_receive {:diagnosing, diag_pid}, 1_000
+      on_exit(fn -> Process.exit(diag_pid, :kill) end)
+      diag_ref = Process.monitor(diag_pid)
+
+      send(caller, :fail)
+      assert_receive {:DOWN, ^caller_ref, :process, ^caller, _}, 1_000
+      refute_receive {:halted, _}, 200
+      assert_receive {:DOWN, ^diag_ref, :process, ^diag_pid, _}, 1_000
+    end
+
     test "the backstop survives the caller being killed mid-handoff", ctx do
       {caller, ref} = spawn_blocked([halt_backstop_ms: 300] ++ ctx.base, ctx.test_pid)
       kill_and_wait(caller, ref)
