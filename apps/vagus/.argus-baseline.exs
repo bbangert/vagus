@@ -131,5 +131,15 @@
       "Vagus.Host.Shutdown.arm_backstop/2 spawns a process with bare spawn — no link, no monitor. If the process crashes, nothing observes it: no restart, no log, no cleanup.",
     reason:
       "Deliberate: the backstop exists to outlive the supervision trees :init.stop unwinds and a caller killed during that teardown, so it cannot be linked, monitored or supervised. It lives at most 62 s and its only failure mode is not halting, which leaves the pre-existing bounds."
+  },
+  %{
+    analysis: "failure",
+    file: "lib/vagus/ssh_exec.ex",
+    title: "Catch-all rescue swallows exceptions",
+    at_label: "this catch takes everything",
+    detail:
+      "Vagus.SSHExec.put_chars/1 takes every exception in a catch clause without re-raising, logging, or matching a type. Bugs become silence: the failure surfaces later, far from its cause, with the stacktrace gone.",
+    reason:
+      "Nothing is swallowed: when the caller's MFA raises, the proxy forwards the original request untouched, so the real device re-applies it and returns the proper error to the caller."
   }
 ]
