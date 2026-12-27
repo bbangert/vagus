@@ -333,10 +333,30 @@ defmodule Vagus.Runtime.MigrationTest do
                Migration.space(Keyword.put(opts, :image_present?, fn _ -> false end))
     end
 
-    test "pull_space/2 asks nothing once the migration is done", %{opts: opts} do
+    test "pull_space/2 keeps the floor on a board that never had balena", %{opts: opts} do
+      File.rm_rf!(opts[:legacy_root])
+      refute File.exists?(opts[:marker])
+      floor = 1024 * @mib
+
+      assert Migration.pull_space(@core, Keyword.put(opts, :df, df_free(floor - 1024))) ==
+               {:short, floor, floor - 1024}
+
+      assert Migration.pull_space(@core, Keyword.put(opts, :df, df_free(floor))) == :ok
+    end
+
+    test "pull_space/2 keeps a 1 GiB floor once the migration is done", %{opts: opts} do
       File.mkdir_p!(Path.dirname(opts[:marker]))
       File.write!(opts[:marker], "")
-      assert Migration.pull_space(@core, Keyword.put(opts, :df, df_free(1))) == :ok
+      floor = 1024 * @mib
+
+      assert Migration.pull_space(@core, Keyword.put(opts, :df, df_free(floor - 1024))) ==
+               {:short, floor, floor - 1024}
+
+      assert Migration.pull_space(@core, Keyword.put(opts, :df, df_free(floor))) == :ok
+      assert Migration.pull_space(@core, Keyword.put(opts, :df, df_free(floor + 1024))) == :ok
+
+      assert Migration.pull_space(@core, Keyword.put(opts, :df, fn _ -> {"", 1} end)) ==
+               {:error, :df_failed}
     end
   end
 
