@@ -121,5 +121,15 @@
       "Vagus.Core.Versions starts before Vagus.Core.Client under Vagus.Core.Supervisor, yet depends on it. During startup, Vagus.Core.Versions can run while Vagus.Core.Client is not yet alive — calls into it fail until the tree finishes booting.",
     reason:
       "Versions reaches Client only to post or dismiss the held-update notification, from a one-shot process spawned after an upstream fetch succeeds, never from init/1. Vagus.Core.Notification turns a missing Client (:noproc exit) into {:error, _} and Versions retries at its next latest/update_available? call. Ordering Versions after Client would only couple it to Client's restarts under :rest_for_one, dropping its cache and in-flight callers for no gain."
+  },
+  %{
+    analysis: "failure",
+    file: "lib/vagus/host/shutdown.ex",
+    title: "Unlinked process spawned",
+    at_label: "spawned here",
+    detail:
+      "Vagus.Host.Shutdown.arm_backstop/2 spawns a process with bare spawn — no link, no monitor. If the process crashes, nothing observes it: no restart, no log, no cleanup.",
+    reason:
+      "Deliberate: the backstop exists to outlive the supervision trees :init.stop unwinds and a caller killed during that teardown, so it cannot be linked, monitored or supervised. It lives at most 62 s and its only failure mode is not halting, which leaves the pre-existing bounds."
   }
 ]

@@ -84,6 +84,20 @@ defmodule Vagus.Host.Shutdown do
   deferred and tracked in the plan; this module is the call-site
   convention, not an unconditional guarantee.
 
+  ## Halt backstop
+
+  After the handoff, teardown is bounded by `erlinit`'s ~10 s once it has been
+  told and by `nerves_heart`'s watchdog. `nerves_runtime`'s 10-minute halt is
+  no independent bound: it sleeps in a process spawned with the caller's group
+  leader, so the application master kills it when the caller's application
+  stops, and a stall in an application stopped later is bounded by nothing in
+  the VM. This module therefore arms a 60 s `:erlang.halt/2` whose process has
+  `init` as group leader. OTP's `-shutdown_time` is no substitute: it only
+  bounds init's application-stop phase and does nothing when `:init.stop/0` is
+  never reached. A poweroff that hits the backstop without `erlinit` having
+  been told comes back as a reboot. A raw `Nerves.Runtime.reboot/0` or
+  `:init.stop()` from IEx still bypasses it (see "The known gap").
+
   ## Watchdog stand-down
 
   An app's process restarts its container on a `die` while it is wanted
@@ -106,9 +120,9 @@ defmodule Vagus.Host.Shutdown do
 
   ## Budgets
 
-  `300_000` ms bounds the whole stop sequence, well under `nerves_runtime`'s
-  own ~10-minute halt backstop after `:init.stop/0`. It is split three
-  ways: the `application` apps stopped ahead of Core (35 s per app, all at
+  `300_000` ms bounds the whole stop sequence, well under the 10-minute halt
+  `nerves_runtime` arms after `:init.stop/0`, which is not itself reliable
+  (see "Halt backstop"). It is split three ways: the `application` apps stopped ahead of Core (35 s per app, all at
   once), then Core until a deadline that keeps the same 35 s plus a 5 s
   margin back for the `initialize`, `system` and `services` apps stopped
   after it. Those run Core's dependencies, MQTT among them, so they must
@@ -122,6 +136,8 @@ defmodule Vagus.Host.Shutdown do
   require Logger
 
   @total_budget_ms 300_000
+  @halt_backstop_ms 60_000
+  @diagnostics_ms 2_000
 
   @doc """
   Stops every started app container and HA Core (best-effort, bounded),
@@ -194,6 +210,8 @@ defmodule Vagus.Host.Shutdown do
         "core #{inspect(core_result)}, elapsed #{elapsed}ms"
     )
 
+    backstop = arm_backstop(kind, opts)
+
     try do
       call_runtime(kind, opts)
     rescue
@@ -214,10 +232,95 @@ defmodule Vagus.Host.Shutdown do
 
         resume(opts)
         :erlang.raise(kind_caught, reason, __STACKTRACE__)
+    after
+      # With the real Nerves call only a failure reaches here; a return means
+      # an injected runtime.
+      disarm(backstop)
     end
 
     :ok
   end
+
+  # Plain spawn: it must outlive a caller that is killed while the tree unwinds.
+  defp arm_backstop(kind, opts) do
+    ms = Keyword.get(opts, :halt_backstop_ms, @halt_backstop_ms)
+    halt = Keyword.get(opts, :halt, &halt/0)
+    ref = make_ref()
+
+    pid =
+      spawn(fn ->
+        # An application master kills every process whose group leader it is
+        # when its application stops; an inherited one would take the backstop
+        # down before a later application's stall.
+        with init when is_pid(init) <- Process.whereis(:init),
+             do: Process.group_leader(self(), init)
+
+        receive do
+          {:disarm, ^ref} ->
+            :ok
+        after
+          ms ->
+            diagnose(kind, ms)
+            halt.()
+        end
+      end)
+
+    {pid, ref}
+  catch
+    kind_caught, reason ->
+      Logger.error(
+        "Vagus.Host.Shutdown: arming the halt backstop failed (caught #{kind_caught}: " <>
+          "#{inspect(reason)}), proceeding with #{kind} unguarded"
+      )
+
+      nil
+  end
+
+  defp disarm(nil), do: :ok
+  defp disarm({pid, ref}), do: send(pid, {:disarm, ref})
+
+  # :init.get_status/0 calls init with no timeout and init may not answer
+  # mid-stop, so the halt must not depend on the diagnostics finishing.
+  defp diagnose(kind, ms) do
+    {pid, mref} = spawn_monitor(fn -> log_diagnostics(kind, ms) end)
+
+    receive do
+      {:DOWN, ^mref, :process, ^pid, _} -> :ok
+    after
+      @diagnostics_ms -> :ok
+    end
+  end
+
+  # Two log calls so the first survives if the second blocks.
+  defp log_diagnostics(kind, ms) do
+    busiest =
+      Process.list()
+      |> Enum.flat_map(&process_summary/1)
+      |> Enum.sort_by(&elem(&1, 1), :desc)
+      |> Enum.take(5)
+
+    Logger.error(
+      "Vagus.Host.Shutdown: VM still alive #{ms}ms after the #{kind} handoff — halting; " <>
+        "busiest processes: #{inspect(busiest)}"
+    )
+
+    Logger.error("Vagus.Host.Shutdown: init status #{inspect(:init.get_status())}")
+  end
+
+  defp process_summary(pid) do
+    case Process.info(pid, [:registered_name, :message_queue_len, :current_function]) do
+      nil ->
+        []
+
+      info ->
+        name = if info[:registered_name] in [nil, []], do: pid, else: info[:registered_name]
+        [{name, info[:message_queue_len], info[:current_function]}]
+    end
+  end
+
+  # flush: false because flushing waits on port output, which is what may be
+  # stalled.
+  defp halt, do: :erlang.halt(1, flush: false)
 
   defp resume(opts) do
     :persistent_term.erase({__MODULE__, :in_flight})
