@@ -355,7 +355,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: bbangert/nerves_system_vagus
-          ref: v0.14.0
+          ref: v0.14.1
           path: nerves_system_vagus
 
       - name: Check for unused locked deps
